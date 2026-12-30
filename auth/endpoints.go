@@ -53,7 +53,7 @@ func expireLoginCookie(w http.ResponseWriter, r *http.Request, name string) {
 
 // Handlers serves the browser auth endpoints.
 type Handlers struct {
-	idp    idp.IdP
+	idps   *idp.Set
 	sess   session.Manager
 	sealer *session.Sealer
 	cfg    Config
@@ -62,9 +62,15 @@ type Handlers struct {
 	log    *slog.Logger
 }
 
-// NewHandlers builds the auth endpoint handlers.
+// NewHandlers builds the auth endpoint handlers for a single IdP.
 func NewHandlers(i idp.IdP, s session.Manager, sealer *session.Sealer, cfg Config, scfg session.Config, idCfg session.IdentityConfig) *Handlers {
-	return &Handlers{idp: i, sess: s, sealer: sealer, cfg: cfg, scfg: scfg, idCfg: idCfg, log: slog.Default()}
+	return NewHandlersSet(idp.Single(i), s, sealer, cfg, scfg, idCfg)
+}
+
+// NewHandlersSet builds the auth endpoint handlers for a set of IdPs: Login
+// picks one by the idp query parameter, CallbackFor serves each one's callback.
+func NewHandlersSet(set *idp.Set, s session.Manager, sealer *session.Sealer, cfg Config, scfg session.Config, idCfg session.IdentityConfig) *Handlers {
+	return &Handlers{idps: set, sess: s, sealer: sealer, cfg: cfg, scfg: scfg, idCfg: idCfg, log: slog.Default()}
 }
 
 func randToken() string {
@@ -80,14 +86,21 @@ func secure(r *http.Request) bool {
 	return true
 }
 
-// Login starts the OIDC flow: seal transient state, redirect to the IdP.
+// Login starts the OIDC flow against the IdP named by the idp query parameter
+// (the default IdP when absent): seal transient state, redirect to the IdP.
 func (h *Handlers) Login(w http.ResponseWriter, r *http.Request) {
+	name, provider, ok := h.idps.Login(r.URL.Query().Get("idp"))
+	if !ok {
+		http.Error(w, "unknown identity provider", http.StatusBadRequest)
+		return
+	}
 	ls := loginState{
 		State:    randToken(),
 		Nonce:    randToken(),
 		ReturnTo: safeReturnTo(r.URL.Query().Get("return_to")),
+		IdP:      name,
 	}
-	if h.idp.UsesPKCE() {
+	if provider.UsesPKCE() {
 		ls.Verifier = oauth2.GenerateVerifier()
 	}
 	sealed, err := sealLoginState(h.sealer, ls)
@@ -105,11 +118,25 @@ func (h *Handlers) Login(w http.ResponseWriter, r *http.Request) {
 		Name: loginCookieName(ls.State), Value: sealed, Path: "/", HttpOnly: true,
 		Secure: secure(r), SameSite: http.SameSiteLaxMode, MaxAge: loginTTL,
 	})
-	http.Redirect(w, r, h.idp.AuthCodeURL(ls.State, ls.Nonce, ls.Verifier), http.StatusFound)
+	http.Redirect(w, r, provider.AuthCodeURL(ls.State, ls.Nonce, ls.Verifier), http.StatusFound)
 }
 
-// Callback completes the OIDC flow: verify state, exchange, build the session.
+// Callback completes a sign-in started against the default IdP. It is the
+// callback of a single-IdP gateway; with several IdPs mount CallbackFor.
 func (h *Handlers) Callback(w http.ResponseWriter, r *http.Request) {
+	name, _, _ := h.idps.Default()
+	h.callback(w, r, name)
+}
+
+// CallbackFor returns the callback handler of the named IdP: mount it at the
+// path of that IdP's redirectURL.
+func (h *Handlers) CallbackFor(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) { h.callback(w, r, name) }
+}
+
+// callback completes the OIDC flow for the IdP named name: verify state,
+// exchange the code at that IdP, build the session.
+func (h *Handlers) callback(w http.ResponseWriter, r *http.Request, name string) {
 	q := r.URL.Query()
 	state := q.Get("state")
 	// A cookie written before sign-ins had their own is still read, so a
@@ -127,6 +154,20 @@ func (h *Handlers) Callback(w http.ResponseWriter, r *http.Request) {
 		h.rejectCallback(w, r, "login session invalid; please restart sign-in")
 		return
 	}
+	// A sign-in is redeemed only at the callback of the IdP it was started
+	// against; otherwise one provider's authorization code would be sent to
+	// another provider's token endpoint. State sealed before sign-ins recorded
+	// their IdP names none, and is accepted only where a single IdP can log
+	// anyone in, so a sign-in in flight across an upgrade still completes.
+	if ls.IdP != name && (ls.IdP != "" || len(h.idps.LoginNames()) != 1) {
+		h.rejectCallback(w, r, "login session invalid; please restart sign-in")
+		return
+	}
+	_, provider, ok := h.idps.Login(name)
+	if !ok {
+		http.Error(w, "unknown identity provider", http.StatusBadRequest)
+		return
+	}
 	if q.Get("error") != "" {
 		http.Error(w, "identity provider returned an error", http.StatusBadRequest)
 		return
@@ -138,21 +179,22 @@ func (h *Handlers) Callback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	tokens, identity, err := h.idp.Exchange(ctx, code, ls.Verifier, ls.Nonce)
+	tokens, identity, err := provider.Exchange(ctx, code, ls.Verifier, ls.Nonce)
 	if err != nil {
-		h.log.Error("auth: token exchange", "err", err)
+		h.log.Error("auth: token exchange", "idp", name, "err", err)
 		http.Error(w, "authentication failed", http.StatusBadGateway)
 		return
 	}
 	var userinfo map[string]any
 	if NeedsUserInfo(h.idCfg) {
-		userinfo, err = h.idp.UserInfo(ctx, tokens.AccessToken)
+		userinfo, err = provider.UserInfo(ctx, tokens.AccessToken)
 		if err != nil {
-			h.log.Error("auth: userinfo", "err", err)
+			h.log.Error("auth: userinfo", "idp", name, "err", err)
 			http.Error(w, "authentication failed", http.StatusBadGateway)
 			return
 		}
 	}
+	identity.Provider = name
 	if err := h.sess.Issue(w, r, identity, userinfo, tokens); err != nil {
 		h.log.Error("auth: write session", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
