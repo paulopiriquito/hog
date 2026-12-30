@@ -15,6 +15,11 @@ type Refresher interface {
 	Refresh(ctx context.Context, refreshToken string) (*idp.Tokens, error)
 }
 
+// Refreshers resolves the Refresher of the IdP that issued a session
+// (Session.IdP). A nil result means that IdP cannot refresh — an unknown name,
+// or a verification-only connector — and leaves the session's token as it is.
+type Refreshers func(idpName string) Refresher
+
 // StateProviderConfig is the parsed gateway `stateProvider` block. Config is the
 // opaque sub-block passed verbatim to the registered StateProvider plugin factory.
 type StateProviderConfig struct {

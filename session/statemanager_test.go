@@ -541,3 +541,46 @@ func TestStateManagerReAdmitsRecordFromRefreshReRead(t *testing.T) {
 		})
 	}
 }
+
+func TestStateManagerRefreshUsesIssuingIdP(t *testing.T) {
+	fa := &fakeRefresher{tok: &idp.Tokens{AccessToken: "a-at", RefreshToken: "rt-a", Expiry: time.Now().Add(time.Hour)}}
+	fb := &fakeRefresher{tok: &idp.Tokens{AccessToken: "b-at", RefreshToken: "rt-b", Expiry: time.Now().Add(time.Hour)}}
+	cfg := Config{CookieName: "hog_session", Key: []byte(key32), TTL: time.Hour, FingerprintHeaders: []string{"User-Agent"}}
+	m, err := NewStateManagerFor(cfg, newMemStore(), func(name string) Refresher {
+		switch name {
+		case "a":
+			return fa
+		case "b":
+			return fb
+		}
+		return nil
+	}, 60*time.Second, "hog:sess:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := readWithCookie(t, m, issueExpiringATFrom(t, m, "b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fa.n != 0 || fb.n != 1 {
+		t.Fatalf("refresh calls: a=%d b=%d, want a=0 b=1", fa.n, fb.n)
+	}
+	if got.AccessToken != "b-at" || got.IdP != "b" {
+		t.Fatalf("session = %+v, want b-at from b", got)
+	}
+}
+
+func TestStateManagerNoRefresherForIdPKeepsSession(t *testing.T) {
+	cfg := Config{CookieName: "hog_session", Key: []byte(key32), TTL: time.Hour, FingerprintHeaders: []string{"User-Agent"}}
+	m, err := NewStateManagerFor(cfg, newMemStore(), func(string) Refresher { return nil }, 60*time.Second, "hog:sess:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := readWithCookie(t, m, issueExpiringATFrom(t, m, "gone"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AccessToken != "old-at" {
+		t.Fatalf("access token = %q, want the untouched old-at", got.AccessToken)
+	}
+}
