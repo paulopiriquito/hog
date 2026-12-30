@@ -217,6 +217,42 @@ spec:
   redirectURL: https://api.example.com/auth/callback
 `,
 		},
+		{
+			name: "require.idp may not be an empty string",
+			yaml: `
+apiVersion: hog.dev/v1
+kind: Policy
+metadata:
+  name: blank-idp
+spec:
+  require:
+    idp: ""
+`,
+		},
+		{
+			name: "require.idp may not be an empty list",
+			yaml: `
+apiVersion: hog.dev/v1
+kind: Policy
+metadata:
+  name: no-idp
+spec:
+  require:
+    idp: []
+`,
+		},
+		{
+			name: "require.idp may not list an empty name",
+			yaml: `
+apiVersion: hog.dev/v1
+kind: Policy
+metadata:
+  name: blank-idp-item
+spec:
+  require:
+    idp: [staff, ""]
+`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -270,5 +306,43 @@ func TestServedCopyInSync(t *testing.T) {
 	}
 	if !bytes.Equal(internalCopy, websiteCopy) {
 		t.Fatal("internal/configschema/hog.schema.json and website/docs/hog.schema.json have diverged; keep them byte-identical")
+	}
+}
+
+func TestMultiIdPConfigValidates(t *testing.T) {
+	sch := compileSchema(t)
+	const docs = `
+apiVersion: hog.dev/v1
+kind: Gateway
+metadata: { name: hog }
+spec:
+  auth:
+    defaultIdP: staff
+---
+apiVersion: hog.dev/v1
+kind: Policy
+metadata: { name: staff-only }
+spec:
+  require:
+    idp: [staff]
+---
+apiVersion: hog.dev/v1
+kind: Policy
+metadata: { name: staff-scalar }
+spec:
+  require:
+    idp: staff
+`
+	for i, doc := range splitDocs([]byte(docs)) {
+		var v any
+		if err := yaml.Unmarshal(doc, &v); err != nil {
+			t.Fatalf("doc %d: yaml unmarshal: %v", i, err)
+		}
+		if v == nil {
+			continue
+		}
+		if err := sch.Validate(toJSONCompatible(t, v)); err != nil {
+			t.Fatalf("doc %d rejected by the schema: %v", i, err)
+		}
 	}
 }

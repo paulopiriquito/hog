@@ -483,7 +483,7 @@
     "idpSpec": {
       "type": "object",
       "required": ["type"],
-      "description": "kind: IdP spec — an identity-provider connector. HOG supports exactly one active IdP resource today. The entire spec (including `type`) is handed to the registered IdP module's factory, the same polymorphic pattern as a Route's handler, so a custom (non-\"oidc\") type's fields are accepted as-is. \"oidc\" is the only built-in type and is validated below.",
+      "description": "kind: IdP spec — an identity-provider connector. A config may declare several IdP resources; each is identified by its metadata.name, which must be unique, and each login-capable one needs its own redirectURL path. The entire spec (including `type`) is handed to the registered IdP module's factory, the same polymorphic pattern as a Route's handler, so a custom (non-\"oidc\") type's fields are accepted as-is. \"oidc\" is the only built-in type and is validated below.",
       "properties": {
         "type": {
           "type": "string",
@@ -733,7 +733,7 @@
     "gatewayAuthConfig": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Paths for the built-in login/logout endpoints.",
+      "description": "Paths for the built-in login/logout endpoints, and the default identity provider.",
       "properties": {
         "loginPath": {
           "type": "string",
@@ -742,6 +742,10 @@
         "logoutPath": {
           "type": "string",
           "description": "Path that ends the session and (if supported by the IdP) starts RP-initiated logout. Defaults to \"/auth/logout\"."
+        },
+        "defaultIdP": {
+          "type": "string",
+          "description": "metadata.name of the IdP resource a login without an `idp` query parameter runs against (including the redirect of an unauthenticated visitor from a protected app route). Defaults to the first login-capable IdP in document order. Must name a configured IdP that is not verificationOnly."
         }
       }
     },
@@ -905,7 +909,7 @@
     "policyRequire": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The built-in (Tier A) group/claim rule. Must not be empty if present: at least one group or claim entry is required.",
+      "description": "The built-in (Tier A) group/claim/IdP rule. Must not be empty if present: at least one group, claim or idp entry is required.",
       "properties": {
         "groups": {
           "$ref": "#/$defs/stringArray",
@@ -920,6 +924,13 @@
             ]
           },
           "description": "All-of across keys; each value is a scalar or list of acceptable values (any-of within that claim)."
+        },
+        "idp": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+          ],
+          "description": "Any-of: the principal must have been authenticated by one of the listed IdP resources (by metadata.name). A subject is only unique within its IdP, so a rule that identifies people by subject or by a provider-specific claim should also pin the IdP."
         }
       }
     },
