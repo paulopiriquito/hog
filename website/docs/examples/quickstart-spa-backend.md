@@ -241,6 +241,8 @@ before proxying, and HOG rewrites the request before it reaches
 
 - **`X-User-Id`** — always present; the session subject. Never spoofable —
   HOG strips any inbound `X-User-*` header before injecting its own.
+- **`X-User-Idp: default`** — the `metadata.name` of the `IdP` that issued
+  the session.
 - **`X-User-Email`, `X-User-Name`, `X-User-Given-Name`, `X-User-Family-Name`**
   — one header per passport claim. This example uses the default claim set;
   configure a different set with `identity.claims` on the `Gateway` spec.
@@ -271,7 +273,8 @@ before proxying, and HOG rewrites the request before it reaches
 - **`/auth/*` auto-mounts** — `/auth/login`, `/auth/logout`,
   `/auth/session`, and the callback path derived from `redirectURL` are all
   wired up automatically once both `session` and an `IdP` are configured.
-  There's exactly one active `IdP` resource per config.
+  This quickstart uses one `IdP` resource; a config can declare
+  [several](../operations/authentication.md#several-identity-providers).
 - **A public shell, gated API** — if you'd rather the SPA shell always
   load (so it can show its own "sign in" state) and only the API redirect
   to `401`, set `access: { auth: public }` on the `app` route and leave

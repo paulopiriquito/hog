@@ -17,6 +17,18 @@ services:
         aliases:
           - dex.hog.localhost
 
+  dex2:
+    image: dexidp/dex:v2.41.1
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    volumes:
+      - ./dex2/config.yaml:/etc/dex/config.yaml:ro
+    ports:
+      - "5557:5557"
+    networks:
+      default:
+        aliases:
+          - dex2.hog.localhost
+
   backend:
     build:
       context: ./backend
@@ -30,6 +42,7 @@ services:
       - ./web:/srv/web:ro
     depends_on:
       - dex
+      - dex2
       - backend
 
   hog-static:

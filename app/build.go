@@ -7,9 +7,12 @@ import (
 	"crypto/ed25519"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/paulopiriquito/hog/v2/auth"
 	"github.com/paulopiriquito/hog/v2/authz"
@@ -45,11 +48,14 @@ type pluginSpec struct {
 }
 
 // App is the assembled runtime: the request handler plus shared services that
-// auth middlewares and endpoints depend on (the active IdP today; session
-// manager and state provider in later sub-projects). IdP is nil if none configured.
+// auth middlewares and endpoints depend on. IdPs is the set of configured
+// identity providers (nil if none); IdP is the default one — the IdP a login
+// without an idp parameter runs against, or the first configured IdP when none
+// can log anyone in.
 type App struct {
 	Handler http.Handler
 	IdP     idp.IdP
+	IdPs    *idp.Set
 	Session session.Manager
 }
 
@@ -147,7 +153,7 @@ func parsePlugin(r config.Resource, order int) (PluginInstance, error) {
 
 // Build assembles cfg into an *App: one ServeMux where each route's pattern
 // maps to its composed chain (fixed skeleton + matching request-plugins +
-// matching response-plugins + terminal), plus the single active IdP (if any).
+// matching response-plugins + terminal), plus the set of configured IdPs (if any).
 // reg supplies module instances.
 func Build(cfg Config, reg *registry.Registry, logger *slog.Logger) (*App, error) {
 	if logger == nil {
@@ -155,35 +161,50 @@ func Build(cfg Config, reg *registry.Registry, logger *slog.Logger) (*App, error
 	}
 	logger = logger.With("service", cfg.Telemetry.Service.Name)
 	accessLog := telemetry.AccessLog(cfg.Telemetry.AccessLog, logger)
-	active, err := buildIdP(cfg.IdPResources, reg)
+	authCfg, err := auth.FromYAML(cfg.Gateway.Auth)
 	if err != nil {
 		return nil, err
+	}
+	loginPath := authCfg.LoginPath
+	idps, err := buildIdPs(cfg.IdPResources, reg, authCfg.DefaultIdP)
+	if err != nil {
+		return nil, err
+	}
+	var active idp.IdP
+	if idps != nil {
+		if _, p, ok := idps.Default(); ok {
+			active = p
+		} else {
+			active, _ = idps.Get(idps.Names()[0])
+		}
 	}
 	idCfg, err := session.ParseIdentity(cfg.Gateway.Identity)
 	if err != nil {
 		return nil, err
 	}
-	sess, sessCfg, err := buildSession(cfg.Gateway, idCfg, reg, active)
+	sess, sessCfg, err := buildSession(cfg.Gateway, idCfg, reg, idps)
 	if err != nil {
 		return nil, err
 	}
 	// A verification-only IdP cannot run the authorization-code flow, and the
 	// callback of that flow is the only thing in HOG that ever issues a session
-	// cookie. So a session block on this gateway describes a login that can
-	// never happen: no login, callback or logout endpoint would be mounted, and
-	// every protected app route would redirect to a path that 404s. Refuse the
-	// pair at build time instead of booting a gateway whose login is a dead end.
+	// cookie. So a session block on a gateway where no IdP can log anyone in
+	// describes a login that can never happen: no login, callback or logout
+	// endpoint would be mounted, and every protected app route would redirect to
+	// a path that 404s. Refuse it at build time instead of booting a gateway
+	// whose login is a dead end. A verification-only IdP beside a login-capable
+	// one is fine: it only verifies Bearer tokens.
 	// (The `auth` block alone is not part of this: without a session it is inert
 	// for any configuration, verification-only or not.)
-	if sess != nil && idp.IsVerificationOnly(active) {
-		return nil, fmt.Errorf("the IdP is declared verificationOnly but the gateway also configures a session: a verification-only IdP cannot run the login flow that issues the session cookie, so no login, callback or logout endpoint can be mounted. Remove the session block to run this instance as a token-verifying gateway, or give the IdP a clientSecret and redirectURL and drop verificationOnly")
+	if sess != nil && idps != nil && len(idps.LoginNames()) == 0 {
+		return nil, fmt.Errorf("no IdP can log users in (every IdP is declared verificationOnly) but the gateway also configures a session: a verification-only IdP cannot run the login flow that issues the session cookie, so no login, callback or logout endpoint can be mounted. Remove the session block to run this instance as a token-verifying gateway, or give an IdP a clientSecret and redirectURL and drop verificationOnly")
 	}
 	// Identity resolution gates. SessionGate is nil-safe (pass-through when no
 	// cookie manager); the Bearer gate is available whenever an IdP is configured.
 	sessionGate := auth.SessionGate(sess)
 	var bearerGate chain.Middleware
-	if active != nil {
-		bearerGate = auth.BearerGate(active, idCfg, logger)
+	if idps != nil {
+		bearerGate = auth.BearerGateSet(idps, idCfg, logger)
 	}
 	// Identity assertion hand-off between HOG instances: accept (enrich a
 	// Bearer-authenticated principal, or — with requireBearer:false — authenticate
@@ -209,16 +230,7 @@ func Build(cfg Config, reg *registry.Registry, logger *slog.Logger) (*App, error
 	if idCfg.Groups != nil && idCfg.Groups.As != "" {
 		groupsAs = idCfg.Groups.As
 	}
-	loginPath := "/auth/login"
-	var authCfg auth.Config
-	if sess != nil {
-		authCfg, err = auth.FromYAML(cfg.Gateway.Auth)
-		if err != nil {
-			return nil, err
-		}
-		loginPath = authCfg.LoginPath
-	}
-	if sess != nil && active == nil {
+	if sess != nil && idps == nil {
 		logger.Warn("session configured without an IdP: protected routes will redirect to the login path, but the auth endpoints are not mounted",
 			"loginPath", loginPath)
 	}
@@ -226,6 +238,9 @@ func Build(cfg Config, reg *registry.Registry, logger *slog.Logger) (*App, error
 	seen := make(map[string]string) // match pattern -> first route name using it
 	compiledPolicies, err := authz.Compile(context.Background(), cfg.Policies)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkPolicyIdPs(compiledPolicies, idps); err != nil {
 		return nil, err
 	}
 	trusted, err := chain.ParseTrustedProxies(cfg.Gateway.TrustedProxies)
@@ -264,7 +279,7 @@ func Build(cfg Config, reg *registry.Registry, logger *slog.Logger) (*App, error
 		if rerr != nil {
 			return nil, rerr
 		}
-		authActive := sess != nil || active != nil || assertionGate != nil
+		authActive := sess != nil || idps != nil || assertionGate != nil
 		var gates chain.Gates
 		if authActive {
 			slot := sessionGate
@@ -328,12 +343,12 @@ func Build(cfg Config, reg *registry.Registry, logger *slog.Logger) (*App, error
 		}
 		mux.Handle(rt.Match, chain.Compose(terminal, mws...))
 	}
-	if active != nil && sess != nil {
+	if idps != nil && sess != nil {
 		sealer, err := session.NewSealer(sessCfg.Key)
 		if err != nil {
 			return nil, err
 		}
-		h := auth.NewHandlers(active, sess, sealer, authCfg, *sessCfg, idCfg)
+		h := auth.NewHandlersSet(idps, sess, sealer, authCfg, *sessCfg, idCfg)
 		mux.HandleFunc(authCfg.LoginPath, h.Login)
 		// Logout is state-changing, so it is POST-only (a non-POST gets 405 from the
 		// mux). Same-origin is enforced by the gateway-wide security stage: a POST is
@@ -341,7 +356,16 @@ func Build(cfg Config, reg *registry.Registry, logger *slog.Logger) (*App, error
 		// This closes cross-site forced-logout (the old any-method mount allowed a
 		// cross-site GET navigation to clear the session).
 		mux.HandleFunc("POST "+authCfg.LogoutPath, h.Logout)
-		mux.HandleFunc(callbackPath(cfg.IdPResources), h.Callback)
+		callbacks, err := callbackPaths(cfg.IdPResources, idps)
+		if err != nil {
+			return nil, err
+		}
+		for _, cb := range callbacks {
+			if with := callbackCollision(cb.path, authCfg, sessCfg.InfoPath, seen); with != "" {
+				return nil, fmt.Errorf("idp %q: its callback path %q collides with %s", cb.name, cb.path, with)
+			}
+			mux.HandleFunc(cb.path, h.CallbackFor(cb.name))
+		}
 		mux.Handle(sessCfg.InfoPath, session.InfoHandler(sess))
 	}
 	// Wrap the whole mux in the OTel server handler. We deliberately use the
@@ -365,19 +389,61 @@ func Build(cfg Config, reg *registry.Registry, logger *slog.Logger) (*App, error
 	// (or any route) ever sees them. forwarded never touches traceparent, so
 	// trace continuation from a trusted LB is unaffected.
 	handler = forwarded.Wrap(handler)
-	return &App{Handler: handler, IdP: active, Session: sess}, nil
+	return &App{Handler: handler, IdP: active, IdPs: idps, Session: sess}, nil
 }
 
-// callbackPath derives the OAuth callback path from the single IdP resource's
-// redirectURL (it must match what the IdP redirects to). Default /auth/callback.
-func callbackPath(resources []config.Resource) string {
-	if len(resources) != 1 {
-		return "/auth/callback"
+// idpCallback is one login-capable IdP and the path its callback is mounted at.
+type idpCallback struct{ name, path string }
+
+// callbackPaths derives the callback route of every login-capable IdP from its
+// redirectURL. Two IdPs on one path is an error: the path is what tells HOG
+// which provider a response came from.
+func callbackPaths(resources []config.Resource, idps *idp.Set) ([]idpCallback, error) {
+	login := idps.LoginNames()
+	seen := make(map[string]string, len(login))
+	out := make([]idpCallback, 0, len(login))
+	for _, r := range resources {
+		if !slices.Contains(login, r.Metadata.Name) {
+			continue
+		}
+		p := callbackPath(r)
+		if prev, dup := seen[p]; dup {
+			return nil, fmt.Errorf("idp %q: its callback path %q (the path of redirectURL) is already used by idp %q; give each IdP its own redirectURL path, e.g. /auth/callback/%s",
+				r.Metadata.Name, p, prev, r.Metadata.Name)
+		}
+		seen[p] = r.Metadata.Name
+		out = append(out, idpCallback{name: r.Metadata.Name, path: p})
 	}
+	return out, nil
+}
+
+// callbackCollision names what else is mounted at a callback path, or returns
+// "" when the path is free. routes maps each route's match pattern to its name.
+// The mux would panic on the login path, the session info path and a route with
+// the same pattern; the logout path is mounted for POST only, so the mux would
+// accept it, but a callback that shares it is refused as well.
+func callbackCollision(path string, authCfg auth.Config, infoPath string, routes map[string]string) string {
+	switch path {
+	case authCfg.LoginPath:
+		return "the login path"
+	case authCfg.LogoutPath:
+		return "the logout path"
+	case infoPath:
+		return "the session info path"
+	}
+	if name, ok := routes[path]; ok {
+		return fmt.Sprintf("route %q", name)
+	}
+	return ""
+}
+
+// callbackPath derives the OAuth callback path from an IdP resource's
+// redirectURL (it must match what the IdP redirects to). Default /auth/callback.
+func callbackPath(r config.Resource) string {
 	var spec struct {
 		RedirectURL string `yaml:"redirectURL"`
 	}
-	if err := resources[0].Spec.Decode(&spec); err != nil || spec.RedirectURL == "" {
+	if err := r.Spec.Decode(&spec); err != nil || spec.RedirectURL == "" {
 		return "/auth/callback"
 	}
 	u, err := url.Parse(spec.RedirectURL)
@@ -394,11 +460,11 @@ func combine(a, b chain.Middleware) chain.Middleware {
 }
 
 // buildSession constructs the session Manager: a server-side stateManager when a
-// stateProvider block is configured (the IdP is threaded in for silent refresh),
+// stateProvider block is configured (the IdP set is threaded in for silent refresh),
 // else the stateless cookie manager. An absent session block ⇒ nil manager (or an
 // error if a stateProvider is set without one). A bad session key, an unknown
 // stateProvider type, or store-construction failure all fail-fast.
-func buildSession(g gateway.Settings, idCfg session.IdentityConfig, reg *registry.Registry, active idp.IdP) (session.Manager, *session.Config, error) {
+func buildSession(g gateway.Settings, idCfg session.IdentityConfig, reg *registry.Registry, idps *idp.Set) (session.Manager, *session.Config, error) {
 	if g.Session.Kind == 0 {
 		if g.StateProvider.Kind != 0 {
 			return nil, nil, fmt.Errorf("stateProvider is configured but no session block is present (the session key encrypts the at-rest record)")
@@ -412,6 +478,11 @@ func buildSession(g gateway.Settings, idCfg session.IdentityConfig, reg *registr
 	cfg.PassportClaims = idCfg.Claims
 	cfg.Groups = idCfg.Groups
 	cfg.SubjectClaim = idCfg.SubjectClaim
+	// The assembled gateway always knows its IdP set, so the set is authoritative
+	// even when empty: with no IdP resource, a session that names an IdP is
+	// refused. LoginNames is nil-safe.
+	cfg.EnforceIdP = true
+	cfg.KnownIdPs = idps.LoginNames()
 
 	if g.StateProvider.Kind != 0 {
 		spc, err := session.ParseStateProvider(g.StateProvider)
@@ -426,7 +497,7 @@ func buildSession(g gateway.Settings, idCfg session.IdentityConfig, reg *registr
 		if !ok {
 			return nil, nil, fmt.Errorf("stateProvider %q is not a session.StateStore", spc.Type)
 		}
-		m, err := session.NewStateManager(cfg, store, active, spc.RefreshSkew, spc.KeyPrefix)
+		m, err := session.NewStateManagerFor(cfg, store, refreshersFor(idps), spc.RefreshSkew, spc.KeyPrefix)
 		if err != nil {
 			return nil, nil, fmt.Errorf("stateProvider %q: %w", spc.Type, err)
 		}
@@ -440,14 +511,33 @@ func buildSession(g gateway.Settings, idCfg session.IdentityConfig, reg *registr
 	return m, &cfg, nil
 }
 
-// buildIdP instantiates the single active IdP (fail-fast). Zero is allowed; two
-// or more is an error for now ("single now, multi-ready").
-func buildIdP(resources []config.Resource, reg *registry.Registry) (idp.IdP, error) {
-	switch len(resources) {
-	case 0:
+// refreshersFor resolves, per session, the IdP that silent refresh goes to: the
+// one that issued the session. A verification-only IdP never issued a refresh
+// token, and an IdP no longer configured cannot be reached, so both yield nil.
+func refreshersFor(idps *idp.Set) session.Refreshers {
+	if idps == nil {
+		return nil
+	}
+	return func(name string) session.Refresher {
+		p, ok := idps.Get(name)
+		if !ok || idp.IsVerificationOnly(p) {
+			return nil
+		}
+		return p
+	}
+}
+
+// buildIdPs instantiates every IdP resource (fail-fast) into a Set, in document
+// order. No IdP resource yields a nil Set. defaultName is auth.defaultIdP.
+func buildIdPs(resources []config.Resource, reg *registry.Registry, defaultName string) (*idp.Set, error) {
+	if len(resources) == 0 {
+		if defaultName != "" {
+			return nil, fmt.Errorf("auth.defaultIdP %q is set but the config has no IdP resource", defaultName)
+		}
 		return nil, nil
-	case 1:
-		r := resources[0]
+	}
+	entries := make([]idp.Named, 0, len(resources))
+	for _, r := range resources {
 		var spec struct {
 			Type string `yaml:"type"`
 		}
@@ -465,10 +555,32 @@ func buildIdP(resources []config.Resource, reg *registry.Registry) (idp.IdP, err
 		if !ok {
 			return nil, fmt.Errorf("idp %q (type %q) is not an idp.IdP", r.Metadata.Name, spec.Type)
 		}
-		return got, nil
-	default:
-		return nil, fmt.Errorf("config has %d IdP resources; exactly one is supported for now", len(resources))
+		entries = append(entries, idp.Named{Name: r.Metadata.Name, IdP: got})
 	}
+	return idp.NewSet(entries, defaultName)
+}
+
+// checkPolicyIdPs rejects a policy whose require.idp names an IdP that is not
+// configured: no principal could ever carry that name. Policies are checked in
+// name order so the reported one is stable. A nil idps has no names.
+func checkPolicyIdPs(policies map[string]*authz.Policy, idps *idp.Set) error {
+	configured := idps.Names()
+	list := "none"
+	if len(configured) > 0 {
+		list = strings.Join(configured, ", ")
+	}
+	for _, key := range slices.Sorted(maps.Keys(policies)) {
+		p := policies[key]
+		if p.Require == nil {
+			continue
+		}
+		for _, name := range p.Require.IdP {
+			if !slices.Contains(configured, name) {
+				return fmt.Errorf("policy %q: require.idp names %q, which is not a configured IdP (configured: %s)", p.Name, name, list)
+			}
+		}
+	}
+	return nil
 }
 
 // handlerForwardsIdentity reads the terminal handler's forwardIdentity flag so an

@@ -132,3 +132,17 @@ func TestBuildInputReflectsPopulatedPrincipal(t *testing.T) {
 		t.Fatalf("labels = %v", labels)
 	}
 }
+
+func TestBuildInputCarriesIdP(t *testing.T) {
+	r := httptest.NewRequest("GET", "http://h/x", nil)
+	in := buildInput(&session.Principal{Subject: "u-1", IdP: "staff"}, r, "x", nil)
+	if in["idp"] != "staff" {
+		t.Fatalf("input.idp = %v, want staff", in["idp"])
+	}
+	// Present and empty for an anonymous request, never omitted: an omitted key
+	// would make `input.idp != "staff"` undefined and a deny rule silently not fire.
+	anon := buildInput(nil, r, "x", nil)
+	if v, ok := anon["idp"]; !ok || v != "" {
+		t.Fatalf("anonymous input.idp = %v (present: %v), want empty string", v, ok)
+	}
+}

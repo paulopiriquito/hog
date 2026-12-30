@@ -179,7 +179,7 @@ spec:
 
 ---
 # -----------------------------------------------------------------------------
-# IdP — the OIDC connector. HOG supports exactly one active IdP today.
+# IdP — the OIDC connector. A config may declare several, each with its own name.
 # -----------------------------------------------------------------------------
 apiVersion: hog.dev/v1
 kind: IdP
@@ -461,6 +461,9 @@ spec:
     # that claim). Uncomment to additionally require a claim match:
     # claims:
     #   tier: [gold, platinum]
+    # Any-of: the principal must have been authenticated by one of the
+    # listed IdP resources (by metadata.name). Uncomment to require it:
+    # idp: [default]
 
 ---
 # -----------------------------------------------------------------------------

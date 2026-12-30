@@ -93,11 +93,17 @@ which one you're getting:
 | Response | Meaning | Likely cause |
 |---|---|---|
 | `400 login session expired; please restart sign-in` | No login cookie for this callback's `state` on the request. | The login attempt is more than 10 minutes old, the browser dropped the cookie, or the user opened the callback URL directly/replayed it. |
-| `400 login session invalid; please restart sign-in` | The login cookie failed to decrypt. | `session.key` changed mid-flow (a deploy/rotation), or the cookie was tampered with. |
+| `400 login session invalid; please restart sign-in` | The login cookie failed to decrypt, or the sign-in belongs to another IdP. | `session.key` changed mid-flow (a deploy/rotation), or the cookie was tampered with. With several IdPs: the sign-in was started against a different IdP than the one whose callback received it, or it was started before a second login-capable IdP was added and so names none. Restart the sign-in. |
 | `400 identity provider returned an error` | The IdP redirected back with an `error` query parameter. | The user denied consent, or the IdP rejected the request (misconfigured client at the IdP). |
 | `400 invalid authentication response` | Missing `code`, or `state` doesn't match what HOG issued. | A stale/replayed callback URL, or a `state` mismatch (possible CSRF attempt, correctly rejected). |
 | `502 authentication failed` | Code exchange or the userinfo fetch failed. | `clientSecret` is wrong, `redirectURL` doesn't exactly match what's registered at the IdP, or HOG can't reach the IdP's token/userinfo endpoint from where it runs. |
 | `500 internal error` | Session issuance failed after a successful exchange. | Usually a `stateProvider` store write failure in delegated-state mode. |
+
+The login endpoint has one failure of its own:
+
+| Response | Meaning | Likely cause |
+|---|---|---|
+| `400 unknown identity provider` | The `?idp=` name on the login path is not a configured, login-capable IdP. | A typo in the link, a name that differs from the `IdP` resource's `metadata.name`, or an IdP declared `verificationOnly`. |
 
 The three `400`s about the login session and the `state` are only returned
 to a browser without a valid session. When the browser already holds one,
@@ -107,6 +113,26 @@ If HOG **fails to start** rather than serving any of the above, `IdP.spec`
 discovery against `issuer` failed — HOG performs OIDC discovery once at
 boot and fails fast on a bad or unreachable issuer, rather than retrying
 per request.
+
+## Several identity providers
+
+See [several identity providers](authentication.md#several-identity-providers)
+for the model.
+
+- **A Bearer request is answered `401` although the token is valid.** With
+  several IdPs, a token is only handed to the IdP whose `issuer` equals the
+  token's `iss`, compared as an exact string. If no configured `IdP`
+  declares that issuer, the request is `401`. Check the `iss` claim of the
+  token against each `IdP`'s `issuer`, character for character (scheme and
+  trailing slash included).
+
+Startup failures specific to several IdPs:
+
+| Startup error | Cause | Fix |
+|---|---|---|
+| `policy "<name>": require.idp names "<idp>", which is not a configured IdP (configured: …)` | A policy's `require.idp` names an IdP the config does not declare. | Correct the name to an `IdP` resource's `metadata.name`, or declare the IdP. |
+| `idp "<name>": its callback path "<path>" (the path of redirectURL) is already used by idp "<other>"; give each IdP its own redirectURL path, e.g. /auth/callback/<name>` | Two login-capable IdPs share a callback path, including two that both default to `/auth/callback`. | Give each IdP a `redirectURL` with its own path, and register it at the provider. |
+| `idp "<name>": its callback path "<path>" collides with the login path` (or `the logout path`, `the session info path`, `route "<route>"`) | The path of an IdP's `redirectURL` equals `auth.loginPath`, `auth.logoutPath`, `session.infoPath` or a route's `match`. | Move the `redirectURL` to a path nothing else uses. |
 
 ## Cookies not set (or not sent back)
 

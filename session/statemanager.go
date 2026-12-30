@@ -33,15 +33,27 @@ type stateManager struct {
 	cfg         Config
 	sealer      *sealer
 	store       StateStore
-	provider    Refresher // nil ⇒ no silent refresh
+	refreshers  Refreshers // nil ⇒ no silent refresh
 	refreshSkew time.Duration
 	keyPrefix   string
 	refresh     keyedMutex
 	log         *slog.Logger
 }
 
-// NewStateManager builds the server-side Manager (fail-fast on a bad key).
+// NewStateManager builds the server-side Manager for a gateway with a single
+// IdP: provider refreshes every session (nil ⇒ no silent refresh).
 func NewStateManager(cfg Config, store StateStore, provider Refresher, refreshSkew time.Duration, keyPrefix string) (Manager, error) {
+	var refreshers Refreshers
+	if provider != nil {
+		refreshers = func(string) Refresher { return provider }
+	}
+	return NewStateManagerFor(cfg, store, refreshers, refreshSkew, keyPrefix)
+}
+
+// NewStateManagerFor builds the server-side Manager (fail-fast on a bad key).
+// refreshers picks the Refresher by the IdP that issued each session, so with
+// several IdPs a refresh token is only ever sent back to its own provider.
+func NewStateManagerFor(cfg Config, store StateStore, refreshers Refreshers, refreshSkew time.Duration, keyPrefix string) (Manager, error) {
 	s, err := newSealer32(cfg.Key)
 	if err != nil {
 		return nil, err
@@ -56,7 +68,7 @@ func NewStateManager(cfg Config, store StateStore, provider Refresher, refreshSk
 		cfg:         cfg,
 		sealer:      s,
 		store:       store,
-		provider:    provider,
+		refreshers:  refreshers,
 		refreshSkew: refreshSkew,
 		keyPrefix:   keyPrefix,
 		log:         slog.Default(),
@@ -145,8 +157,13 @@ func (m *stateManager) Read(r *http.Request) (*Session, error) {
 	if !fingerprintEqual(rec.Session.Fingerprint, computeFingerprint(m.cfg.FingerprintHeaders, r)) {
 		return nil, ErrInvalidSession
 	}
+	if !admitIdP(m.cfg, &rec.Session) {
+		return nil, ErrInvalidSession
+	}
 	rec = m.maybeRefresh(r.Context(), key, c.Value, rec)
-	if rec == nil {
+	// Admit again: the refresh path may return a record re-read from the store,
+	// e.g. one an instance on an older build re-stored without its IdP.
+	if rec == nil || !admitIdP(m.cfg, &rec.Session) {
 		return nil, ErrInvalidSession
 	}
 	rec.Session.CorrelationID = correlationID(c.Value)
@@ -168,7 +185,11 @@ func correlationID(sessionID string) string {
 // The in-process single-flight assumes store.Set is synchronously durable before
 // it returns; an async/replica-lagged store degrades to the (benign) cross-instance case.
 func (m *stateManager) maybeRefresh(ctx context.Context, key, sessionID string, rec *storedSession) *storedSession {
-	if m.provider == nil || rec.RefreshToken == "" {
+	if m.refreshers == nil || rec.RefreshToken == "" {
+		return rec
+	}
+	provider := m.refreshers(rec.Session.IdP)
+	if provider == nil {
 		return rec
 	}
 	if !time.Now().After(rec.AccessExpiry.Add(-m.refreshSkew)) {
@@ -188,7 +209,7 @@ func (m *stateManager) maybeRefresh(ctx context.Context, key, sessionID string, 
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
-	tok, err := m.provider.Refresh(rctx, rec.RefreshToken)
+	tok, err := provider.Refresh(rctx, rec.RefreshToken)
 	if err != nil || tok == nil {
 		if time.Now().Before(rec.AccessExpiry) {
 			m.log.Warn("session: silent refresh failed; access token still valid", "err", err) // never log the token

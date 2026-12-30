@@ -70,7 +70,9 @@ A few things worth noting:
 - **`session.key`** must be exactly 32 bytes (AES-256); `session.ttl`
   defaults to `8h` if you omit it — it's shown here for clarity.
 - **`kind: IdP`** is a standalone resource, not nested under `Gateway.spec`.
-  HOG supports exactly one active `IdP` today. Its `redirectURL`'s path
+  This example declares one `IdP`; a gateway can declare
+  [several](../operations/authentication.md#several-identity-providers).
+  Its `redirectURL`'s path
   becomes the callback route automatically (`/auth/callback` here) — you
   don't declare a `Route` for it.
 - The `/` route is `type: app` (inferred from `handler.type: static`) with
@@ -133,6 +135,8 @@ before proxying, and HOG rewrites the request before it reaches
 
 - **`X-User-Id`** — always present; the session subject. Never spoofable —
   HOG strips any inbound `X-User-*` header before injecting its own.
+- **`X-User-Idp: default`** — the `metadata.name` of the `IdP` that issued
+  the session.
 - **`X-User-Email`, `X-User-Name`, `X-User-Given-Name`, `X-User-Family-Name`**
   — one header per passport claim. The default claim set is `email`, `name`,
   `given_name`, `family_name`; configure a different set with `identity.claims`

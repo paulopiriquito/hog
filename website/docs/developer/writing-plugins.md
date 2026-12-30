@@ -183,7 +183,10 @@ to a specific interface by the app:
 - **`config.KindIdP`** — an identity-provider connector implementing
   `idp.IdP`. HOG ships a built-in OIDC connector
   (`idp.Register`); registering your own under a different `name` lets a
-  route select it the same way.
+  route select it the same way. A connector may also implement the optional
+  `idp.IssuerAware` (`Issuer() string`): on a gateway with several IdPs it
+  is then asked to verify only Bearer tokens whose `iss` matches. One that
+  does not implement it, or returns `""`, is asked for every token.
 
 All four follow the factory shown above: decode `RawConfig` into a typed
 struct, validate eagerly, return a value satisfying the kind's expected

@@ -13,10 +13,12 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -222,7 +224,109 @@ spec: { type: oidc, issuer: `+fakeIssuer(t)+`, clientID: c, clientSecret: s, red
 	}
 }
 
-func TestBuildRejectsMultipleIdP(t *testing.T) {
+func registerEchoIdP(reg *registry.Registry) {
+	reg.Register(config.KindTerminalHandler, "echo-idp", func(string, registry.RawConfig) (any, error) {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, r.Header.Get("X-User-Id")+"|"+r.Header.Get("X-User-Idp"))
+		}), nil
+	})
+}
+
+// twoIdPGateway returns a session-enabled config with IdPs "a" and "b".
+func twoIdPGateway(issA, issB, authBlock string) string {
+	return `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  session:
+    key: "` + testKey + `"
+` + authBlock + `
+---
+kind: IdP
+metadata: { name: a }
+spec: { type: oidc, issuer: ` + issA + `, clientID: c, clientSecret: s, redirectURL: https://app.example/auth/callback/a }
+---
+kind: IdP
+metadata: { name: b }
+spec: { type: oidc, issuer: ` + issB + `, clientID: c, clientSecret: s, redirectURL: https://app.example/auth/callback/b }
+`
+}
+
+func loginRedirect(t *testing.T, a *App, target string) (int, string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", target, nil)
+	req.Header.Set("User-Agent", "UA")
+	a.Handler.ServeHTTP(rec, req)
+	return rec.Code, rec.Header().Get("Location")
+}
+
+func TestBuildAcceptsSeveralIdPs(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	issA, issB := fakeIssuer(t), fakeIssuer(t)
+	cfg, err := Parse(mustDecode(t, twoIdPGateway(issA, issB, "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Build(cfg, reg, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if a.IdPs == nil || a.IdPs.Len() != 2 {
+		t.Fatalf("App.IdPs = %v, want two IdPs", a.IdPs)
+	}
+	if a.IdP == nil {
+		t.Fatal("App.IdP (the default IdP) not set")
+	}
+	if code, loc := loginRedirect(t, a, "/auth/login"); code != http.StatusFound || !strings.HasPrefix(loc, issA) {
+		t.Fatalf("/auth/login → %d %s, want a redirect to IdP a (%s)", code, loc, issA)
+	}
+	if code, loc := loginRedirect(t, a, "/auth/login?idp=b"); code != http.StatusFound || !strings.HasPrefix(loc, issB) {
+		t.Fatalf("/auth/login?idp=b → %d %s, want a redirect to IdP b (%s)", code, loc, issB)
+	}
+	if code, _ := loginRedirect(t, a, "/auth/login?idp=nope"); code != http.StatusBadRequest {
+		t.Fatalf("/auth/login?idp=nope → %d, want 400", code)
+	}
+	// Each IdP's callback is mounted at its own redirectURL path: without a
+	// login cookie it answers 400, never 404.
+	for _, p := range []string{"/auth/callback/a", "/auth/callback/b"} {
+		rec := httptest.NewRecorder()
+		a.Handler.ServeHTTP(rec, httptest.NewRequest("GET", p+"?state=x&code=y", nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s → %d, want 400 (mounted, no login cookie)", p, rec.Code)
+		}
+	}
+}
+
+func TestBuildDefaultIdP(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	issA, issB := fakeIssuer(t), fakeIssuer(t)
+	cfg, err := Parse(mustDecode(t, twoIdPGateway(issA, issB, "  auth: { defaultIdP: b }")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Build(cfg, reg, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if code, loc := loginRedirect(t, a, "/auth/login"); code != http.StatusFound || !strings.HasPrefix(loc, issB) {
+		t.Fatalf("/auth/login → %d %s, want the default IdP b (%s)", code, loc, issB)
+	}
+
+	cfg, err = Parse(mustDecode(t, twoIdPGateway(issA, issB, "  auth: { defaultIdP: nope }")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Build(cfg, reg, nil); err == nil || !strings.Contains(err.Error(), "defaultIdP") {
+		t.Fatalf("Build err = %v, want an unknown-defaultIdP error", err)
+	}
+}
+
+func TestBuildRejectsDuplicateIdPName(t *testing.T) {
 	reg := registry.New()
 	terminal.Register(reg)
 	idp.Register(reg)
@@ -233,18 +337,192 @@ metadata: { name: hog }
 spec: {}
 ---
 kind: IdP
-metadata: { name: a }
-spec: { type: oidc, issuer: `+iss+`, clientID: c, clientSecret: s, redirectURL: https://app/cb }
+metadata: { name: corp }
+spec: { type: oidc, issuer: `+iss+`, clientID: c, clientSecret: s, redirectURL: https://app/cb/1 }
 ---
 kind: IdP
-metadata: { name: b }
-spec: { type: oidc, issuer: `+iss+`, clientID: c, clientSecret: s, redirectURL: https://app/cb }
+metadata: { name: corp }
+spec: { type: oidc, issuer: `+iss+`, clientID: d, clientSecret: s, redirectURL: https://app/cb/2 }
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Build(cfg, reg, nil); err == nil {
-		t.Fatal("want error for multiple IdP resources")
+	if _, err := Build(cfg, reg, nil); err == nil || !strings.Contains(err.Error(), "duplicate IdP name") {
+		t.Fatalf("Build err = %v, want a duplicate-name error", err)
+	}
+}
+
+func TestBuildRejectsSharedCallbackPath(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	issA, issB := fakeIssuer(t), fakeIssuer(t)
+	shared := strings.ReplaceAll(twoIdPGateway(issA, issB, ""), "/auth/callback/a", "/auth/callback/b")
+	cfg, err := Parse(mustDecode(t, shared))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Build(cfg, reg, nil)
+	if err == nil || !strings.Contains(err.Error(), "callback path") {
+		t.Fatalf("Build err = %v, want a shared-callback-path error", err)
+	}
+}
+
+func TestBuildBearerRoutedToIssuingIdP(t *testing.T) {
+	reg := registry.New()
+	registerEchoIdP(reg)
+	idp.Register(reg)
+	issA, _ := newBearerIdP(t, "c")
+	issB, signB := newBearerIdP(t, "c")
+	cfg, err := Parse(mustDecode(t, `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  identity: { claims: [], userInfo: never }
+---
+kind: IdP
+metadata: { name: a }
+spec: { type: oidc, issuer: `+issA+`, clientID: c, clientSecret: s, redirectURL: https://app/cb/a }
+---
+kind: IdP
+metadata: { name: b }
+spec: { type: oidc, issuer: `+issB+`, clientID: c, clientSecret: s, redirectURL: https://app/cb/b }
+---
+kind: Policy
+metadata: { name: from-a }
+spec: { require: { idp: [a] } }
+---
+kind: Route
+metadata: { name: api }
+spec: { match: /api/, type: service, handler: { type: echo-idp } }
+---
+kind: Route
+metadata: { name: a-only }
+spec: { match: /a-only/, type: service, handler: { type: echo-idp }, access: { authorize: [from-a] } }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Build(cfg, reg, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer "+signB(nil))
+		a.Handler.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := get("/api/"); rec.Code != http.StatusOK || rec.Body.String() != "user-123|b" {
+		t.Fatalf("/api/ → %d %q, want 200 user-123|b", rec.Code, rec.Body.String())
+	}
+	if rec := get("/a-only/"); rec.Code != http.StatusForbidden {
+		t.Fatalf("/a-only/ with a token from b → %d, want 403", rec.Code)
+	}
+}
+
+func TestBuildRejectsPolicyNamingUnknownIdP(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	cfg, err := Parse(mustDecode(t, twoIdPGateway(fakeIssuer(t), fakeIssuer(t), "")+`---
+kind: Policy
+metadata: { name: from-c }
+spec: { require: { idp: [a, c] } }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Build(cfg, reg, nil)
+	want := `policy "from-c": require.idp names "c", which is not a configured IdP (configured: a, b)`
+	if err == nil || err.Error() != want {
+		t.Fatalf("Build err = %v, want %s", err, want)
+	}
+}
+
+func TestBuildRejectsPolicyRequiringIdPWithoutAny(t *testing.T) {
+	cfg, err := Parse(mustDecode(t, `
+kind: Gateway
+metadata: { name: hog }
+spec: {}
+---
+kind: Policy
+metadata: { name: from-a }
+spec: { require: { idp: [a] } }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Build(cfg, registry.New(), nil)
+	want := `policy "from-a": require.idp names "a", which is not a configured IdP (configured: none)`
+	if err == nil || err.Error() != want {
+		t.Fatalf("Build err = %v, want %s", err, want)
+	}
+}
+
+func TestBuildSessionNeedsALoginCapableIdP(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	issA, issB := fakeIssuer(t), fakeIssuer(t)
+	cfg, err := Parse(mustDecode(t, `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  session:
+    key: "`+testKey+`"
+---
+kind: IdP
+metadata: { name: a }
+spec: { type: oidc, verificationOnly: true, issuer: `+issA+`, clientID: c }
+---
+kind: IdP
+metadata: { name: b }
+spec: { type: oidc, verificationOnly: true, issuer: `+issB+`, clientID: c }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Build(cfg, reg, nil); err == nil || !strings.Contains(err.Error(), "verificationOnly") {
+		t.Fatalf("Build err = %v, want the verificationOnly+session refusal", err)
+	}
+}
+
+// A verification-only IdP may sit beside a login-capable one: the session is
+// served by the latter, the former only verifies Bearer tokens.
+func TestBuildVerificationOnlyBesideLoginIdP(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	issA, issB := fakeIssuer(t), fakeIssuer(t)
+	cfg, err := Parse(mustDecode(t, `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  session:
+    key: "`+testKey+`"
+---
+kind: IdP
+metadata: { name: partners }
+spec: { type: oidc, verificationOnly: true, issuer: `+issA+`, clientID: c }
+---
+kind: IdP
+metadata: { name: staff }
+spec: { type: oidc, issuer: `+issB+`, clientID: c, clientSecret: s, redirectURL: https://app.example/auth/callback }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Build(cfg, reg, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if code, loc := loginRedirect(t, a, "/auth/login"); code != http.StatusFound || !strings.HasPrefix(loc, issB) {
+		t.Fatalf("/auth/login → %d %s, want the only login-capable IdP (%s)", code, loc, issB)
+	}
+	if code, _ := loginRedirect(t, a, "/auth/login?idp=partners"); code != http.StatusBadRequest {
+		t.Fatalf("/auth/login?idp=partners → %d, want 400", code)
 	}
 }
 
@@ -629,6 +907,14 @@ spec:
 // factory's eager discovery succeeds.
 func fakeIssuer(t *testing.T) string {
 	t.Helper()
+	iss, _ := fakeIssuerMux(t)
+	return iss
+}
+
+// fakeIssuerMux is fakeIssuer that also hands back the server's mux, so a test
+// can add endpoints (the discovery document names /t as the token endpoint).
+func fakeIssuerMux(t *testing.T) (string, *http.ServeMux) {
+	t.Helper()
 	mux := http.NewServeMux()
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -640,7 +926,25 @@ func fakeIssuer(t *testing.T) string {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"keys":[]}`))
 	})
-	return srv.URL
+	return srv.URL, mux
+}
+
+// refreshCountingIssuer is a fakeIssuer whose token endpoint answers the
+// refresh_token grant with a fresh access token, and counts those requests.
+func refreshCountingIssuer(t *testing.T) (issuer string, refreshes func() int) {
+	t.Helper()
+	iss, mux := fakeIssuerMux(t)
+	var n atomic.Int64
+	mux.HandleFunc("/t", func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("grant_type") != "refresh_token" {
+			http.Error(w, "unsupported grant", http.StatusBadRequest)
+			return
+		}
+		n.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"at-refreshed","token_type":"Bearer","expires_in":3600,"refresh_token":"rt-rotated"}`))
+	})
+	return iss, func() int { return int(n.Load()) }
 }
 
 func TestEnforcementPublicAppRouteServedUnauth(t *testing.T) {
@@ -2373,5 +2677,267 @@ spec: { type: oidc, issuer: `+fakeIssuer(t)+`, clientID: c, clientSecret: s, ver
 	}
 	if _, err := Build(cfg, reg, nil); err == nil {
 		t.Fatal("want an error for verificationOnly combined with a clientSecret")
+	}
+}
+
+// echoIdPAppRoute is an app route that requires a session and echoes
+// "X-User-Id|X-User-Idp" (see registerEchoIdP).
+const echoIdPAppRoute = `---
+kind: Route
+metadata: { name: spa }
+spec: { match: /app/, type: app, handler: { type: echo-idp }, access: { auth: required } }
+`
+
+// buildFrom parses and builds a config, failing the test on any error.
+func buildFrom(t *testing.T, reg *registry.Registry, yaml string) *App {
+	t.Helper()
+	cfg, err := Parse(mustDecode(t, yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Build(cfg, reg, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	return a
+}
+
+// issueSessionFor issues a session through the built app's own manager, as the
+// callback of the IdP named provider would, and returns the cookies it set.
+func issueSessionFor(t *testing.T, a *App, provider string, tok *idp.Tokens) []*http.Cookie {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("User-Agent", "UA")
+	if err := a.Session.Issue(rec, req, &idp.Identity{Subject: "u-1", Provider: provider}, nil, tok); err != nil {
+		t.Fatal(err)
+	}
+	return rec.Result().Cookies()
+}
+
+// getWithCookies sends GET target with the fingerprint header the session was
+// issued under and the given cookies.
+func getWithCookies(a *App, target string, cookies []*http.Cookie) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", target, nil)
+	req.Header.Set("User-Agent", "UA")
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	a.Handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func hourToken() *idp.Tokens {
+	return &idp.Tokens{AccessToken: "at", Expiry: time.Now().Add(time.Hour)}
+}
+
+// Build tells the session manager which IdPs may own a session: a session keeps
+// the IdP that issued it, and stops being one when that IdP is not configured.
+func TestBuildSessionBoundToConfiguredIdPs(t *testing.T) {
+	reg := registry.New()
+	registerEchoIdP(reg)
+	idp.Register(reg)
+	issA, issB := fakeIssuer(t), fakeIssuer(t)
+	two := buildFrom(t, reg, twoIdPGateway(issA, issB, "")+echoIdPAppRoute)
+
+	fromB := issueSessionFor(t, two, "b", hourToken())
+	if rec := getWithCookies(two, "/auth/session", fromB); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"idp":"b"`) {
+		t.Fatalf("/auth/session → %d %s, want 200 reporting idp b", rec.Code, rec.Body.String())
+	}
+	if rec := getWithCookies(two, "/app/", fromB); rec.Code != http.StatusOK || rec.Body.String() != "u-1|b" {
+		t.Fatalf("/app/ → %d %q, want 200 u-1|b", rec.Code, rec.Body.String())
+	}
+
+	// The same key, but IdP b is gone: its session is no longer one.
+	onlyA := buildFrom(t, reg, `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  session:
+    key: "`+testKey+`"
+---
+kind: IdP
+metadata: { name: a }
+spec: { type: oidc, issuer: `+issA+`, clientID: c, clientSecret: s, redirectURL: https://app.example/auth/callback/a }
+`+echoIdPAppRoute)
+	if rec := getWithCookies(onlyA, "/auth/session", fromB); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("a-only gateway, session from b: /auth/session → %d, want 401", rec.Code)
+	}
+	if rec := getWithCookies(onlyA, "/app/", fromB); rec.Code != http.StatusFound {
+		t.Fatalf("a-only gateway, session from b: /app/ → %d, want a 302 to the login", rec.Code)
+	}
+
+	// With two IdPs a session that names none cannot be attributed to either.
+	anonymous := issueSessionFor(t, two, "", hourToken())
+	if rec := getWithCookies(two, "/auth/session", anonymous); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("two-IdP gateway, session with no IdP: /auth/session → %d, want 401", rec.Code)
+	}
+}
+
+// A session sealed before sessions recorded their IdP survives the upgrade on a
+// gateway with a single IdP, and is attributed to it.
+func TestBuildLegacySessionOnSingleIdPGateway(t *testing.T) {
+	// mintSessionCookie seals with a manager that knows no IdP and an Identity
+	// with no Provider: what a build without multi-IdP wrote.
+	legacy := mintSessionCookie(t, testKey)
+	single := func(metadata string) *App {
+		reg := registry.New()
+		registerEchoIdP(reg)
+		idp.Register(reg)
+		return buildFrom(t, reg, `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  session:
+    key: "`+testKey+`"
+---
+kind: IdP
+metadata: `+metadata+`
+spec: { type: oidc, issuer: `+fakeIssuer(t)+`, clientID: c, clientSecret: s, redirectURL: https://app.example/auth/callback }
+`+echoIdPAppRoute)
+	}
+
+	named := single("{ name: corp }")
+	if rec := getWithCookies(named, "/auth/session", legacy); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"idp":"corp"`) {
+		t.Fatalf("named IdP: /auth/session → %d %s, want 200 reporting idp corp", rec.Code, rec.Body.String())
+	}
+	if rec := getWithCookies(named, "/app/", legacy); rec.Code != http.StatusOK || rec.Body.String() != "u-1|corp" {
+		t.Fatalf("named IdP: /app/ → %d %q, want 200 u-1|corp", rec.Code, rec.Body.String())
+	}
+
+	nameless := single("{}")
+	if rec := getWithCookies(nameless, "/auth/session", legacy); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"subject":"u-1"`) {
+		t.Fatalf("nameless IdP: /auth/session → %d %s, want 200 for u-1", rec.Code, rec.Body.String())
+	}
+	if rec := getWithCookies(nameless, "/app/", legacy); rec.Code != http.StatusOK || rec.Body.String() != "u-1|" {
+		t.Fatalf("nameless IdP: /app/ → %d %q, want 200 u-1|", rec.Code, rec.Body.String())
+	}
+}
+
+// Silent refresh sends a session's refresh token to the IdP that issued the
+// session, and to no other.
+func TestBuildSilentRefreshGoesToIssuingIdP(t *testing.T) {
+	reg := registry.New()
+	registerEchoIdP(reg)
+	registerMemoryStore(reg)
+	idp.Register(reg)
+	issA, refreshedA := refreshCountingIssuer(t)
+	issB, refreshedB := refreshCountingIssuer(t)
+	a := buildFrom(t, reg, twoIdPGateway(issA, issB, "  stateProvider: { type: memory }")+echoIdPAppRoute)
+
+	// The access token expires inside the default 60s refresh skew.
+	cookies := issueSessionFor(t, a, "b", &idp.Tokens{AccessToken: "at", RefreshToken: "rt", Expiry: time.Now().Add(10 * time.Second)})
+	if rec := getWithCookies(a, "/app/", cookies); rec.Code != http.StatusOK || rec.Body.String() != "u-1|b" {
+		t.Fatalf("/app/ → %d %q, want 200 u-1|b", rec.Code, rec.Body.String())
+	}
+	if gotA, gotB := refreshedA(), refreshedB(); gotA != 0 || gotB != 1 {
+		t.Fatalf("refresh requests: a=%d b=%d, want a=0 b=1", gotA, gotB)
+	}
+}
+
+// Each IdP's callback redeems only the sign-ins started against that IdP.
+func TestBuildCallbackBoundToItsIdP(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	a := buildFrom(t, reg, twoIdPGateway(fakeIssuer(t), fakeIssuer(t), ""))
+
+	login := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/auth/login?idp=b", nil)
+	req.Header.Set("User-Agent", "UA")
+	a.Handler.ServeHTTP(login, req)
+	if login.Code != http.StatusFound {
+		t.Fatalf("/auth/login?idp=b → %d, want 302", login.Code)
+	}
+	loc, err := url.Parse(login.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := loc.Query().Get("state")
+	if state == "" {
+		t.Fatalf("no state in the login redirect %s", loc)
+	}
+	target := "?code=c&state=" + url.QueryEscape(state)
+
+	if rec := getWithCookies(a, "/auth/callback/a"+target, login.Result().Cookies()); rec.Code != http.StatusBadRequest {
+		t.Fatalf("a's callback with a sign-in started at b → %d, want 400", rec.Code)
+	}
+	// b's callback accepts the state and goes on to the code exchange, which
+	// the fake issuer (no token endpoint) fails: 502, not the 400 of a refusal.
+	if rec := getWithCookies(a, "/auth/callback/b"+target, login.Result().Cookies()); rec.Code != http.StatusBadGateway {
+		t.Fatalf("b's callback with its own sign-in → %d %q, want 502 (past the state check, exchange fails)", rec.Code, rec.Body.String())
+	}
+}
+
+// A callback path that is also another mounted path is a build error, not a
+// ServeMux pattern-conflict panic.
+func TestBuildRejectsCallbackPathCollision(t *testing.T) {
+	for _, tc := range []struct{ name, path, want string }{
+		{"login", "/auth/login", `idp "corp": its callback path "/auth/login" collides with the login path`},
+		{"logout", "/auth/logout", `idp "corp": its callback path "/auth/logout" collides with the logout path`},
+		{"session info", "/auth/session", `idp "corp": its callback path "/auth/session" collides with the session info path`},
+		{"route", "/app/", `idp "corp": its callback path "/app/" collides with route "spa"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := registry.New()
+			registerEchoIdP(reg)
+			idp.Register(reg)
+			cfg, err := Parse(mustDecode(t, `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  session:
+    key: "`+testKey+`"
+---
+kind: IdP
+metadata: { name: corp }
+spec: { type: oidc, issuer: `+fakeIssuer(t)+`, clientID: c, clientSecret: s, redirectURL: "https://app.example`+tc.path+`" }
+`+echoIdPAppRoute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if p := recover(); p != nil {
+					t.Fatalf("Build panicked: %v", p)
+				}
+			}()
+			_, err = Build(cfg, reg, nil)
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("Build err = %v, want %s", err, tc.want)
+			}
+		})
+	}
+}
+
+// A gateway with a session and no IdP resource vouches for no IdP: a session
+// that names one (issued before every IdP was removed from the config) is
+// refused, while a session that never recorded an IdP keeps working.
+func TestBuildSessionNamingIdPRefusedWithoutIdPResource(t *testing.T) {
+	reg := registry.New()
+	registerEchoIdP(reg)
+	idp.Register(reg)
+	two := buildFrom(t, reg, twoIdPGateway(fakeIssuer(t), fakeIssuer(t), "")+echoIdPAppRoute)
+	fromB := issueSessionFor(t, two, "b", hourToken())
+	if rec := getWithCookies(two, "/app/", fromB); rec.Code != http.StatusOK || rec.Body.String() != "u-1|b" {
+		t.Fatalf("two-IdP gateway: /app/ → %d %q, want 200 u-1|b", rec.Code, rec.Body.String())
+	}
+
+	// The same key and session block, but no IdP resource at all.
+	none := buildFrom(t, reg, `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  session:
+    key: "`+testKey+`"
+`+echoIdPAppRoute)
+	if rec := getWithCookies(none, "/app/", fromB); rec.Code != http.StatusFound {
+		t.Fatalf("no-IdP gateway, session from b: /app/ → %d %q, want a 302 to the login", rec.Code, rec.Body.String())
+	}
+
+	// A session that never recorded an IdP is still served, unattributed.
+	legacy := mintSessionCookie(t, testKey)
+	if rec := getWithCookies(none, "/app/", legacy); rec.Code != http.StatusOK || rec.Body.String() != "u-1|" {
+		t.Fatalf("no-IdP gateway, session with no IdP: /app/ → %d %q, want 200 u-1|", rec.Code, rec.Body.String())
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/paulopiriquito/hog/v2/idp"
@@ -49,11 +50,38 @@ func makeSession(cfg Config, idt *idp.Identity, userinfo map[string]any, tok *id
 		Subject:     resolveSubject(cfg.SubjectClaim, idt.Subject, idt.Claims, userinfo),
 		Passport:    projectPassport(cfg.PassportClaims, idt.Claims, userinfo),
 		Groups:      projectGroups(cfg.Groups, userinfo, idt.Claims),
+		IdP:         idt.Provider,
 		AccessToken: tok.AccessToken, // refresh token intentionally NOT stored in the cookie
 		Expiry:      now.Add(cfg.TTL),
 		IssuedAt:    now,
 		Fingerprint: computeFingerprint(cfg.FingerprintHeaders, r),
 	}
+}
+
+// admitIdP applies cfg.KnownIdPs to a session that was just read. It reports
+// false when the session belongs to an IdP the gateway no longer configures. A
+// session sealed before sessions recorded their IdP carries none: it is
+// attributed to the sole known IdP when there is exactly one, and refused
+// otherwise, because it cannot be told which provider vouched for the subject.
+// In the server-side (state) manager the attribution may be persisted by the
+// next silent refresh.
+//
+// With no known IdP there is no check, unless cfg.EnforceIdP says the empty set
+// is authoritative (a gateway assembled with no IdP resource): a session that
+// names an IdP is then refused, since the gateway vouches for none, and one
+// that names none is admitted unchanged.
+func admitIdP(cfg Config, s *Session) bool {
+	if len(cfg.KnownIdPs) == 0 {
+		return !cfg.EnforceIdP || s.IdP == ""
+	}
+	if s.IdP == "" {
+		if len(cfg.KnownIdPs) != 1 {
+			return false
+		}
+		s.IdP = cfg.KnownIdPs[0]
+		return true
+	}
+	return slices.Contains(cfg.KnownIdPs, s.IdP)
 }
 
 func (m *cookieManager) Issue(w http.ResponseWriter, r *http.Request, idt *idp.Identity, userinfo map[string]any, tok *idp.Tokens) error {
@@ -89,6 +117,9 @@ func (m *cookieManager) Read(r *http.Request) (*Session, error) {
 		return nil, ErrInvalidSession
 	}
 	if !fingerprintEqual(s.Fingerprint, computeFingerprint(m.cfg.FingerprintHeaders, r)) {
+		return nil, ErrInvalidSession
+	}
+	if !admitIdP(m.cfg, &s) {
 		return nil, ErrInvalidSession
 	}
 	return &s, nil

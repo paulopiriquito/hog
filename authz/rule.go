@@ -1,5 +1,5 @@
-// Package authz is HOG's authorization layer: a built-in claim/group rule and an
-// embedded OPA/Rego engine, composed into named policies referenced by routes.
+// Package authz is HOG's authorization layer: a built-in require rule (issuing
+// IdP, groups, claims) and an embedded OPA/Rego engine, composed into named policies referenced by routes.
 // It is the only package that imports open-policy-agent/opa.
 package authz
 
@@ -11,10 +11,38 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Require is the built-in (Tier A) claim/group rule.
+// Require is the built-in (Tier A) claim/group/IdP rule.
 type Require struct {
 	Groups []string                `yaml:"groups"`
 	Claims map[string]StringOrList `yaml:"claims"`
+	IdP    StringOrList            `yaml:"idp"`
+}
+
+// UnmarshalYAML decodes the require block. A key that is present with a null
+// value (`idp:` or `idp: ~`, which is also what an environment placeholder
+// expanding to nothing leaves behind) never reaches StringOrList.UnmarshalYAML,
+// so it would decode exactly like an absent key and the constraint would
+// vanish. A null idp is recorded as a non-nil empty list instead, which Compile
+// rejects; an absent idp stays nil (no constraint).
+func (r *Require) UnmarshalYAML(node *yaml.Node) error {
+	type plain Require
+	var p plain
+	if err := node.Decode(&p); err != nil {
+		return err
+	}
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			v := node.Content[i+1]
+			if v.Kind == yaml.AliasNode && v.Alias != nil {
+				v = v.Alias
+			}
+			if node.Content[i].Value == "idp" && v.ShortTag() == "!!null" {
+				p.IdP = StringOrList{}
+			}
+		}
+	}
+	*r = Require(p)
+	return nil
 }
 
 // StringOrList decodes a YAML scalar or sequence into a []string (any-of).
@@ -39,17 +67,25 @@ func (s *StringOrList) UnmarshalYAML(node *yaml.Node) error {
 }
 
 // Empty reports whether the require imposes no constraint.
-func (r Require) Empty() bool { return len(r.Groups) == 0 && len(r.Claims) == 0 }
+func (r Require) Empty() bool { return len(r.Groups) == 0 && len(r.Claims) == 0 && len(r.IdP) == 0 }
 
-// Satisfied reports whether principal p satisfies r: (groups omitted OR p ∈ ≥1
-// listed group) AND every claim constraint holds. A nil principal satisfies only
-// an empty require (fail-closed).
+// Satisfied reports whether principal p satisfies r: (idp omitted OR p was
+// authenticated by a listed IdP) AND (groups omitted OR p ∈ ≥1 listed group)
+// AND every claim constraint holds. A nil principal satisfies only an empty
+// require (fail-closed).
 func Satisfied(r Require, p *session.Principal) bool {
 	if r.Empty() {
 		return true
 	}
 	if p == nil {
 		return false
+	}
+	if len(r.IdP) > 0 {
+		// An unattributed principal never satisfies an IdP constraint, whatever
+		// the list holds: a require built in code could name "".
+		if p.IdP == "" || !containsStr(r.IdP, p.IdP) {
+			return false
+		}
 	}
 	if len(r.Groups) > 0 && !anyGroup(p.Groups, r.Groups) {
 		return false

@@ -33,6 +33,19 @@ spec:
   redirectURL: https://app.hog.localhost:8443/auth/callback
   scopes: [openid, profile, email, groups]
 ---
+# A second provider, to exercise multi-IdP: sign-ins started with
+# /auth/login?idp=dex2 come back on their own callback path. `dex` above stays
+# first, so it is the default IdP and every single-IdP test is unaffected.
+kind: IdP
+metadata: { name: dex2 }
+spec:
+  type: oidc
+  issuer: http://dex2.hog.localhost:5557
+  clientID: hog
+  clientSecret: hog-secret
+  redirectURL: https://app.hog.localhost:8443/auth/callback/dex2
+  scopes: [openid, profile, email, groups]
+---
 kind: Policy
 metadata: { name: authors }
 spec: { require: { groups: [authors] } }

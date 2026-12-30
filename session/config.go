@@ -30,6 +30,17 @@ type Config struct {
 	InfoPath           string
 	PostLogoutRedirect string
 	SubjectClaim       string // claim that becomes the session subject ("sub" = the token's own subject)
+	// KnownIdPs lists the IdP names allowed to own a session (the login-capable
+	// IdPs of the gateway). Empty disables the check unless EnforceIdP is set. A
+	// session with no IdP is attributed to the sole entry when there is exactly
+	// one.
+	KnownIdPs []string
+	// EnforceIdP makes KnownIdPs authoritative even when it is empty: the
+	// gateway then vouches for no IdP, so a session that names one is refused,
+	// while a session that never recorded an IdP is still admitted. When false
+	// and KnownIdPs is empty there is no check, which is the behaviour for
+	// callers that build a manager directly. App assembly always sets it.
+	EnforceIdP bool
 }
 
 // rawConfig mirrors the YAML; pointers distinguish "omitted" from "explicit empty".

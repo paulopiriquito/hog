@@ -136,6 +136,32 @@ func TestCompileRejectsEmptyClaimList(t *testing.T) {
 	}
 }
 
+func TestCompileRejectsBlankIdP(t *testing.T) {
+	cases := []struct{ name, require, wantErr string }{
+		{"empty list next to groups", "{ groups: [a], idp: [] }", "idp has an empty value list"},
+		{"empty scalar", `{ idp: "" }`, "idp contains an empty name"},
+		{"empty entry in a list", `{ idp: ["", staff] }`, "idp contains an empty name"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Compile(context.Background(), []config.Resource{
+				policyResource(t, "  require: "+tc.require+"\n"),
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want one containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCompileAcceptsScalarIdP(t *testing.T) {
+	if _, err := Compile(context.Background(), []config.Resource{
+		policyResource(t, "  require: { idp: staff }\n"),
+	}); err != nil {
+		t.Fatalf("require.idp alone must compile: %v", err)
+	}
+}
+
 // TestCompileRejectsEmptyRequireBlock is the I1 regression: a present-but-empty
 // `require: {}` decodes to a non-nil *Require with Empty()==true. Before the
 // fix, Compile only rejected spec.Require == nil, so this slipped through and
@@ -159,5 +185,37 @@ func TestCompileRejectsTypoedRequireField(t *testing.T) {
 		policyResource(t, "  require: { group: [admins] }\n"),
 	}); err == nil {
 		t.Fatal("require with only an unrecognized field (typo) ⇒ error (Groups/Claims stay empty ⇒ would always-allow)")
+	}
+}
+
+// A present-but-null idp (what an environment placeholder expanding to nothing
+// leaves behind) must not silently drop the constraint.
+func TestCompileRejectsNullIdP(t *testing.T) {
+	for _, require := range []string{"{ groups: [g], idp: }", "{ groups: [g], idp: ~ }"} {
+		t.Run(require, func(t *testing.T) {
+			_, err := Compile(context.Background(), []config.Resource{
+				policyResource(t, "  require: "+require+"\n"),
+			})
+			if err == nil || !strings.Contains(err.Error(), "idp has an empty value list") {
+				t.Fatalf("err = %v, want one containing %q", err, "idp has an empty value list")
+			}
+		})
+	}
+}
+
+func TestCompileAbsentIdPIsNoConstraint(t *testing.T) {
+	ps, err := Compile(context.Background(), []config.Resource{
+		policyResource(t, "  require: { groups: [g] }\n"),
+	})
+	if err != nil {
+		t.Fatalf("require without idp must compile: %v", err)
+	}
+	for _, p := range ps {
+		if p.Require == nil || len(p.Require.IdP) != 0 {
+			t.Fatalf("require = %+v, want no IdP constraint", p.Require)
+		}
+		if !Satisfied(*p.Require, &session.Principal{Subject: "u-1", Groups: []string{"g"}}) {
+			t.Fatal("a principal in the group and with no IdP must satisfy")
+		}
 	}
 }

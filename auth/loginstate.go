@@ -21,6 +21,10 @@ type loginState struct {
 	Nonce    string `json:"n"`
 	Verifier string `json:"v"`
 	ReturnTo string `json:"r"`
+	// IdP is the name of the IdP this sign-in was started against. The
+	// callback only redeems state issued for its own IdP. Empty in state sealed
+	// before sign-ins recorded their IdP.
+	IdP string `json:"i,omitempty"`
 }
 
 func sealLoginState(sealer *session.Sealer, ls loginState) (string, error) {
