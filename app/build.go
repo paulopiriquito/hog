@@ -361,6 +361,9 @@ func Build(cfg Config, reg *registry.Registry, logger *slog.Logger) (*App, error
 			return nil, err
 		}
 		for _, cb := range callbacks {
+			if with := callbackCollision(cb.path, authCfg, sessCfg.InfoPath, seen); with != "" {
+				return nil, fmt.Errorf("idp %q: its callback path %q collides with %s", cb.name, cb.path, with)
+			}
 			mux.HandleFunc(cb.path, h.CallbackFor(cb.name))
 		}
 		mux.Handle(sessCfg.InfoPath, session.InfoHandler(sess))
@@ -412,6 +415,26 @@ func callbackPaths(resources []config.Resource, idps *idp.Set) ([]idpCallback, e
 		out = append(out, idpCallback{name: r.Metadata.Name, path: p})
 	}
 	return out, nil
+}
+
+// callbackCollision names what else is mounted at a callback path, or returns
+// "" when the path is free. routes maps each route's match pattern to its name.
+// The mux would panic on the login path, the session info path and a route with
+// the same pattern; the logout path is mounted for POST only, so the mux would
+// accept it, but a callback that shares it is refused as well.
+func callbackCollision(path string, authCfg auth.Config, infoPath string, routes map[string]string) string {
+	switch path {
+	case authCfg.LoginPath:
+		return "the login path"
+	case authCfg.LogoutPath:
+		return "the logout path"
+	case infoPath:
+		return "the session info path"
+	}
+	if name, ok := routes[path]; ok {
+		return fmt.Sprintf("route %q", name)
+	}
+	return ""
 }
 
 // callbackPath derives the OAuth callback path from an IdP resource's
