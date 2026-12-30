@@ -205,3 +205,56 @@ func TestBearerGateSubjectFromConfiguredClaim(t *testing.T) {
 		t.Fatalf("seen=%v subject=%q; want a principal with the uid subject", seen, subj)
 	}
 }
+
+func TestBearerGateSetStampsVerifyingIdP(t *testing.T) {
+	a := &fakeIdP{verifyErr: errors.New("not issued by a")}
+	b := &fakeIdP{
+		exchID:   &idp.Identity{Subject: "u-b", Claims: map[string]any{}},
+		userinfo: map[string]any{"email": "b@x.co"},
+	}
+	set, err := idp.NewSet([]idp.Named{{Name: "a", IdP: a}, {Name: "b", IdP: b}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idCfg := session.IdentityConfig{Claims: []string{"email"}, UserInfo: "auto"}
+
+	var got *session.Principal
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = session.FromContext(r.Context())
+	})
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Authorization", "Bearer abc")
+	chain.Compose(next, BearerGateSet(set, idCfg, nil)).ServeHTTP(httptest.NewRecorder(), req)
+
+	if got == nil {
+		t.Fatal("no principal resolved")
+	}
+	if got.IdP != "b" || got.Subject != "u-b" {
+		t.Fatalf("principal = %+v, want u-b from b", got)
+	}
+	// The missing claim is fetched from the userinfo endpoint of the IdP that
+	// verified the token, not from the first one in the set.
+	if got.Passport["email"] != "b@x.co" {
+		t.Fatalf("passport = %v, want email from b's userinfo", got.Passport)
+	}
+}
+
+func TestBearerGateSetNoIdPAcceptsToken(t *testing.T) {
+	a := &fakeIdP{verifyErr: errors.New("not issued by a")}
+	set, err := idp.NewSet([]idp.Named{{Name: "a", IdP: a}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen bool
+	var subj, grp string
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Authorization", "Bearer abc")
+	chain.Compose(probe(&seen, &subj, &grp), BearerGateSet(set, session.IdentityConfig{UserInfo: "never"}, nil)).ServeHTTP(rec, req)
+	if seen {
+		t.Fatal("a token no IdP accepts must not authenticate")
+	}
+	if rec.Header().Get("X-Probe-Bearer-Error") != "1" {
+		t.Fatal("the context must be marked invalid_token")
+	}
+}
