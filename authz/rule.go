@@ -11,10 +11,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Require is the built-in (Tier A) claim/group rule.
+// Require is the built-in (Tier A) claim/group/IdP rule.
 type Require struct {
 	Groups []string                `yaml:"groups"`
 	Claims map[string]StringOrList `yaml:"claims"`
+	IdP    StringOrList            `yaml:"idp"`
 }
 
 // StringOrList decodes a YAML scalar or sequence into a []string (any-of).
@@ -39,16 +40,20 @@ func (s *StringOrList) UnmarshalYAML(node *yaml.Node) error {
 }
 
 // Empty reports whether the require imposes no constraint.
-func (r Require) Empty() bool { return len(r.Groups) == 0 && len(r.Claims) == 0 }
+func (r Require) Empty() bool { return len(r.Groups) == 0 && len(r.Claims) == 0 && len(r.IdP) == 0 }
 
-// Satisfied reports whether principal p satisfies r: (groups omitted OR p ∈ ≥1
-// listed group) AND every claim constraint holds. A nil principal satisfies only
-// an empty require (fail-closed).
+// Satisfied reports whether principal p satisfies r: (idp omitted OR p was
+// authenticated by a listed IdP) AND (groups omitted OR p ∈ ≥1 listed group)
+// AND every claim constraint holds. A nil principal satisfies only an empty
+// require (fail-closed).
 func Satisfied(r Require, p *session.Principal) bool {
 	if r.Empty() {
 		return true
 	}
 	if p == nil {
+		return false
+	}
+	if len(r.IdP) > 0 && !containsStr(r.IdP, p.IdP) {
 		return false
 	}
 	if len(r.Groups) > 0 && !anyGroup(p.Groups, r.Groups) {

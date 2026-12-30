@@ -50,3 +50,47 @@ func TestSatisfied(t *testing.T) {
 		}
 	}
 }
+
+func TestRequireIdP(t *testing.T) {
+	staff := &session.Principal{Subject: "u-1", IdP: "staff"}
+	customer := &session.Principal{Subject: "u-1", IdP: "customers"}
+	r := Require{IdP: StringOrList{"staff", "partners"}}
+
+	if r.Empty() {
+		t.Fatal("a require with only idp is not empty")
+	}
+	if !Satisfied(r, staff) {
+		t.Fatal("a principal from a listed IdP must satisfy")
+	}
+	if Satisfied(r, customer) {
+		t.Fatal("the same subject from another IdP must not satisfy")
+	}
+	if Satisfied(r, nil) {
+		t.Fatal("an anonymous request must not satisfy")
+	}
+	if Satisfied(r, &session.Principal{Subject: "u-1"}) {
+		t.Fatal("a principal with no IdP must not satisfy")
+	}
+}
+
+func TestRequireIdPCombinesWithGroups(t *testing.T) {
+	r := Require{IdP: StringOrList{"staff"}, Groups: []string{"admins"}}
+	if Satisfied(r, &session.Principal{IdP: "staff", Groups: []string{"users"}}) {
+		t.Fatal("idp matches but group does not: must not satisfy")
+	}
+	if !Satisfied(r, &session.Principal{IdP: "staff", Groups: []string{"admins"}}) {
+		t.Fatal("idp and group both match: must satisfy")
+	}
+}
+
+func TestRequireIdPDecodesScalarAndList(t *testing.T) {
+	for _, doc := range []string{"idp: staff", "idp: [staff]"} {
+		var r Require
+		if err := yaml.Unmarshal([]byte(doc), &r); err != nil {
+			t.Fatalf("%s: %v", doc, err)
+		}
+		if len(r.IdP) != 1 || r.IdP[0] != "staff" {
+			t.Fatalf("%s decoded to %v", doc, r.IdP)
+		}
+	}
+}

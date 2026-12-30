@@ -38,7 +38,7 @@ func Compile(ctx context.Context, resources []config.Resource) (map[string]*Poli
 		}
 		hasRego := spec.Rego != nil && spec.Rego.Path != ""
 		if spec.Require != nil && spec.Require.Empty() {
-			return nil, fmt.Errorf("policy %q: require block is empty (no groups or claims) — remove it or add constraints", r.Metadata.Name)
+			return nil, fmt.Errorf("policy %q: require block is empty (no groups, claims or idp) — remove it or add constraints", r.Metadata.Name)
 		}
 		if spec.Require == nil && !hasRego {
 			return nil, fmt.Errorf("policy %q: at least one of require/rego is required", r.Metadata.Name)

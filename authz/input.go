@@ -10,7 +10,7 @@ import (
 // route metadata baked into the gate at build time. It never includes the
 // principal's AccessToken.
 //
-// subject/groups/claims are ALWAYS present in the returned map — present but
+// subject/groups/claims/idp are ALWAYS present in the returned map — present but
 // empty for a nil principal (or a principal with nil Groups/Passport) — never
 // omitted. A Rego rule that references e.g. `input.groups` must see a defined
 // (if empty) value: an omitted key makes the reference undefined, which can
@@ -18,10 +18,12 @@ import (
 // letting anonymous/incomplete-principal requests through (fail open).
 func buildInput(p *session.Principal, r *http.Request, routeName string, labels map[string]string) map[string]any {
 	subject := ""
+	idpName := ""
 	groups := []string{}
 	claims := map[string]any{}
 	if p != nil {
 		subject = p.Subject
+		idpName = p.IdP
 		if p.Groups != nil {
 			groups = p.Groups
 		}
@@ -36,6 +38,7 @@ func buildInput(p *session.Principal, r *http.Request, routeName string, labels 
 		"subject": subject,
 		"groups":  groups,
 		"claims":  claims,
+		"idp":     idpName,
 		"request": map[string]any{
 			"method":     r.Method,
 			"path":       r.URL.Path,
