@@ -258,3 +258,77 @@ func TestBearerGateSetNoIdPAcceptsToken(t *testing.T) {
 		t.Fatal("the context must be marked invalid_token")
 	}
 }
+
+// Only idp.Set vouches for an IdP name; a lone verifier's claim to one is dropped.
+func TestBearerGateIgnoresVerifierSuppliedProvider(t *testing.T) {
+	v := &fakeBearer{id: &idp.Identity{Subject: "u-1", Provider: "forged"}}
+
+	var got *session.Principal
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = session.FromContext(r.Context())
+	})
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Authorization", "Bearer abc")
+	chain.Compose(next, BearerGate(v, session.IdentityConfig{UserInfo: "never"}, nil)).ServeHTTP(httptest.NewRecorder(), req)
+
+	if got == nil {
+		t.Fatal("no principal resolved")
+	}
+	if got.IdP != "" {
+		t.Fatalf("principal IdP = %q, want empty", got.IdP)
+	}
+	if v.id.Provider != "forged" {
+		t.Fatal("the verifier's identity must not be mutated")
+	}
+}
+
+// failingUserInfoIdP counts userinfo calls, all of which fail.
+type failingUserInfoIdP struct {
+	*fakeIdP
+	calls int
+}
+
+func (f *failingUserInfoIdP) UserInfo(context.Context, string) (map[string]any, error) {
+	f.calls++
+	return nil, errors.New("userinfo down")
+}
+
+func TestBearerGateSetUserInfoFailureKeepsIdP(t *testing.T) {
+	a := &fakeIdP{verifyErr: errors.New("not issued by a")}
+	b := &failingUserInfoIdP{fakeIdP: &fakeIdP{exchID: &idp.Identity{Subject: "u-b", Claims: map[string]any{}}}}
+	set, err := idp.NewSet([]idp.Named{{Name: "a", IdP: a}, {Name: "b", IdP: b}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idCfg := session.IdentityConfig{Claims: []string{"email"}, UserInfo: "auto"}
+
+	var got *session.Principal
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = session.FromContext(r.Context())
+	})
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Authorization", "Bearer abc")
+	chain.Compose(next, BearerGateSet(set, idCfg, nil)).ServeHTTP(httptest.NewRecorder(), req)
+
+	if b.calls != 1 {
+		t.Fatalf("userinfo calls = %d, want 1", b.calls)
+	}
+	if got == nil || got.Subject != "u-b" || got.IdP != "b" {
+		t.Fatalf("principal = %+v, want token-only u-b from b", got)
+	}
+}
+
+func TestBearerGateSetNilSetRejects(t *testing.T) {
+	var seen bool
+	var subj, grp string
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Authorization", "Bearer abc")
+	chain.Compose(probe(&seen, &subj, &grp), BearerGateSet(nil, session.IdentityConfig{UserInfo: "never"}, nil)).ServeHTTP(rec, req)
+	if seen {
+		t.Fatal("a nil set must not authenticate")
+	}
+	if rec.Header().Get("X-Probe-Bearer-Error") != "1" {
+		t.Fatal("the context must be marked invalid_token")
+	}
+}

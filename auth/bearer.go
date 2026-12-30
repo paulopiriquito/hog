@@ -54,10 +54,17 @@ type bearerResolve func(ctx context.Context, token string) (*idp.Identity, userI
 // skips when a Principal is already present (cookie wins) or no Bearer header is
 // sent. A token whose subject cannot be resolved — neither `sub` nor the
 // configured `subjectClaim` — marks the context (invalid_token) and proceeds
-// unauthenticated. Tokens are never logged.
+// unauthenticated. Tokens are never logged. The Principal's IdP is left empty on
+// this path: a lone verifier's Identity.Provider is discarded.
 func BearerGate(v BearerVerifier, idCfg session.IdentityConfig, logger *slog.Logger) chain.Middleware {
 	return bearerGate(func(ctx context.Context, token string) (*idp.Identity, userInfoFunc, error) {
 		id, err := v.VerifyAccessToken(ctx, token)
+		if id != nil && id.Provider != "" {
+			// Only idp.Set vouches for an IdP name. Copy: the verifier may share id.
+			unnamed := *id
+			unnamed.Provider = ""
+			id = &unnamed
+		}
 		return id, v.UserInfo, err
 	}, idCfg, logger)
 }

@@ -575,3 +575,141 @@ func TestSingleIdPCallbackStillCompletes(t *testing.T) {
 		t.Fatalf("callback status = %d, want 302 (body %q)", rec.Code, rec.Body.String())
 	}
 }
+
+// verifyOnlyIdP is a fakeIdP that can verify tokens but never start a login.
+type verifyOnlyIdP struct{ *fakeIdP }
+
+func (verifyOnlyIdP) VerificationOnly() bool { return true }
+
+// legacyLogin builds the state and login cookie of a sign-in sealed before
+// sign-ins recorded their IdP.
+func legacyLogin(t *testing.T, sealer *session.Sealer) (string, *http.Cookie) {
+	t.Helper()
+	const state = "legacy-state"
+	sealed, err := sealLoginState(sealer, loginState{State: state, Nonce: "legacy-nonce", ReturnTo: "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state, &http.Cookie{Name: loginCookieName(state), Value: sealed}
+}
+
+// oneLoginIdP is a set with login-capable "a" and verification-only "api".
+func oneLoginIdP() (a, api *fakeIdP, entries []idp.Named) {
+	a, api, _ = twoIdPs()
+	return a, api, []idp.Named{{Name: "a", IdP: a}, {Name: "api", IdP: verifyOnlyIdP{api}}}
+}
+
+func issuedSession(rec *httptest.ResponseRecorder) bool {
+	for _, c := range rec.Result().Cookies() {
+		if strings.HasPrefix(c.Name, "hog_session") && c.MaxAge >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// State naming no IdP cannot say which of two providers its code belongs to.
+// The empty callback name must not slip past that rule.
+func TestCallbackRejectsLegacyStateWithSeveralLoginIdPs(t *testing.T) {
+	for _, name := range []string{"a", ""} {
+		t.Run("callback "+name, func(t *testing.T) {
+			a, b, entries := twoIdPs()
+			h, _, sealer := testHandlersSet(t, entries)
+			state, cookie := legacyLogin(t, sealer)
+
+			rec := httptest.NewRecorder()
+			h.CallbackFor(name)(rec, callbackRequest("/auth/callback/a", state, cookie))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", rec.Code)
+			}
+			if a.lastNonce != "" || b.lastNonce != "" {
+				t.Fatal("no code exchange may happen on ambiguous legacy state")
+			}
+		})
+	}
+}
+
+func TestCallbackAcceptsLegacyStateWithOneLoginIdP(t *testing.T) {
+	_, _, entries := oneLoginIdP()
+	h, _, sealer := testHandlersSet(t, entries)
+	state, cookie := legacyLogin(t, sealer)
+
+	rec := httptest.NewRecorder()
+	h.CallbackFor("a")(rec, callbackRequest("/auth/callback/a", state, cookie))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302 (body %q)", rec.Code, rec.Body.String())
+	}
+	if !issuedSession(rec) {
+		t.Fatal("no session cookie written")
+	}
+}
+
+func TestCallbackForNonLoginIdPIs400(t *testing.T) {
+	for _, name := range []string{"nope", "api"} {
+		t.Run(name, func(t *testing.T) {
+			a, api, entries := oneLoginIdP()
+			h, _, sealer := testHandlersSet(t, entries)
+			state, cookie := legacyLogin(t, sealer)
+
+			rec := httptest.NewRecorder()
+			h.CallbackFor(name)(rec, callbackRequest("/auth/callback/"+name, state, cookie))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", rec.Code)
+			}
+			if a.lastNonce != "" || api.lastNonce != "" {
+				t.Fatal("no code exchange may happen")
+			}
+		})
+	}
+}
+
+func TestLoginVerificationOnlyIdPIs400(t *testing.T) {
+	_, _, entries := oneLoginIdP()
+	h, _, _ := testHandlersSet(t, entries)
+	rec := httptest.NewRecorder()
+	h.Login(rec, httptest.NewRequest("GET", "/auth/login?idp=api", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatal("no login cookie may be set for a verification-only IdP")
+	}
+}
+
+func TestCallbackIncompleteExchangeIs502(t *testing.T) {
+	for name, breakFake := range map[string]func(*fakeIdP){
+		"nil identity": func(f *fakeIdP) { f.exchID = nil },
+		"nil tokens":   func(f *fakeIdP) { f.exchTok = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, _, entries := twoIdPs()
+			breakFake(a)
+			h, _, _ := testHandlersSet(t, entries)
+			_, state, cookie := startLogin(t, h, "/auth/login?idp=a")
+
+			rec := httptest.NewRecorder()
+			h.CallbackFor("a")(rec, callbackRequest("/auth/callback/a", state, cookie))
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502", rec.Code)
+			}
+			if issuedSession(rec) {
+				t.Fatal("no session may be issued")
+			}
+		})
+	}
+}
+
+func TestCallbackDoesNotMutateConnectorIdentity(t *testing.T) {
+	a, _, entries := twoIdPs()
+	h, _, _ := testHandlersSet(t, entries)
+	_, state, cookie := startLogin(t, h, "/auth/login?idp=a")
+
+	rec := httptest.NewRecorder()
+	h.CallbackFor("a")(rec, callbackRequest("/auth/callback/a", state, cookie))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302 (body %q)", rec.Code, rec.Body.String())
+	}
+	if a.exchID.Provider != "" {
+		t.Fatalf("connector identity mutated: Provider = %q", a.exchID.Provider)
+	}
+}

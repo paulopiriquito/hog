@@ -158,12 +158,19 @@ func (h *Handlers) callback(w http.ResponseWriter, r *http.Request, name string)
 	// against; otherwise one provider's authorization code would be sent to
 	// another provider's token endpoint. State sealed before sign-ins recorded
 	// their IdP names none, and is accepted only where a single IdP can log
-	// anyone in, so a sign-in in flight across an upgrade still completes.
-	if ls.IdP != name && (ls.IdP != "" || len(h.idps.LoginNames()) != 1) {
+	// anyone in, so a sign-in in flight across an upgrade still completes. That
+	// holds whatever name this callback was mounted under.
+	var foreign bool
+	if ls.IdP == "" {
+		foreign = len(h.idps.LoginNames()) != 1
+	} else {
+		foreign = ls.IdP != name
+	}
+	if foreign {
 		h.rejectCallback(w, r, "login session invalid; please restart sign-in")
 		return
 	}
-	_, provider, ok := h.idps.Login(name)
+	name, provider, ok := h.idps.Login(name)
 	if !ok {
 		http.Error(w, "unknown identity provider", http.StatusBadRequest)
 		return
@@ -185,6 +192,11 @@ func (h *Handlers) callback(w http.ResponseWriter, r *http.Request, name string)
 		http.Error(w, "authentication failed", http.StatusBadGateway)
 		return
 	}
+	if tokens == nil || identity == nil {
+		h.log.Error("auth: token exchange returned no tokens or identity", "idp", name)
+		http.Error(w, "authentication failed", http.StatusBadGateway)
+		return
+	}
 	var userinfo map[string]any
 	if NeedsUserInfo(h.idCfg) {
 		userinfo, err = provider.UserInfo(ctx, tokens.AccessToken)
@@ -194,8 +206,10 @@ func (h *Handlers) callback(w http.ResponseWriter, r *http.Request, name string)
 			return
 		}
 	}
-	identity.Provider = name
-	if err := h.sess.Issue(w, r, identity, userinfo, tokens); err != nil {
+	// A connector may hand the same Identity to concurrent callers.
+	id := *identity
+	id.Provider = name
+	if err := h.sess.Issue(w, r, &id, userinfo, tokens); err != nil {
 		h.log.Error("auth: write session", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
