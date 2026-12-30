@@ -558,7 +558,8 @@ func TestStateManagerRefreshUsesIssuingIdP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := readWithCookie(t, m, issueExpiringATFrom(t, m, "b"))
+	cookie := issueExpiringATFrom(t, m, "b")
+	got, err := readWithCookie(t, m, cookie)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -567,6 +568,13 @@ func TestStateManagerRefreshUsesIssuingIdP(t *testing.T) {
 	}
 	if got.AccessToken != "b-at" || got.IdP != "b" {
 		t.Fatalf("session = %+v, want b-at from b", got)
+	}
+	again, err := readWithCookie(t, m, cookie)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.IdP != "b" || again.AccessToken != "b-at" || fb.n != 1 {
+		t.Fatalf("re-stored session = %+v with %d refreshes, want b-at from b after 1", again, fb.n)
 	}
 }
 
@@ -582,5 +590,34 @@ func TestStateManagerNoRefresherForIdPKeepsSession(t *testing.T) {
 	}
 	if got.AccessToken != "old-at" {
 		t.Fatalf("access token = %q, want the untouched old-at", got.AccessToken)
+	}
+}
+
+func TestStateManagerDoesNotRefreshUnadmittedSession(t *testing.T) {
+	tests := []struct {
+		name     string
+		issuedBy string
+		known    []string
+	}{
+		{"removed IdP", "customers", []string{"staff"}},
+		{"no IdP with several configured", "", []string{"staff", "customers"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newMemStore()
+			cookie := issueExpiringATFrom(t, stateIdPManager(t, store, nil), tt.issuedBy)
+			f := &fakeRefresher{tok: &idp.Tokens{AccessToken: "new-at", RefreshToken: "rt-2", Expiry: time.Now().Add(time.Hour)}}
+			cfg := Config{CookieName: "hog_session", Key: []byte(key32), TTL: time.Hour, FingerprintHeaders: []string{"User-Agent"}, KnownIdPs: tt.known}
+			reader, err := NewStateManager(cfg, store, f, 60*time.Second, "hog:sess:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readWithCookie(t, reader, cookie); !errors.Is(err, ErrInvalidSession) {
+				t.Fatalf("err = %v, want ErrInvalidSession", err)
+			}
+			if f.n != 0 {
+				t.Fatalf("refresh calls = %d, want 0: the refresh token must not leave for another provider", f.n)
+			}
+		})
 	}
 }

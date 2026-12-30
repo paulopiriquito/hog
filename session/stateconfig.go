@@ -18,6 +18,11 @@ type Refresher interface {
 // Refreshers resolves the Refresher of the IdP that issued a session
 // (Session.IdP). A nil result means that IdP cannot refresh — an unknown name,
 // or a verification-only connector — and leaves the session's token as it is.
+//
+// It may be called with an empty name: a session that recorded no IdP, when
+// Config.KnownIdPs is empty. A resolver for several IdPs must return nil for a
+// name it does not know, including the empty one, rather than fall back to a
+// default.
 type Refreshers func(idpName string) Refresher
 
 // StateProviderConfig is the parsed gateway `stateProvider` block. Config is the
