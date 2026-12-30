@@ -182,6 +182,52 @@ func TestGateRegoDenyThroughHTTP(t *testing.T) {
 	}
 }
 
+func TestGateRequireIdP(t *testing.T) {
+	pols, err := Compile(context.Background(), []config.Resource{
+		policyResource(t, "  require: { idp: [staff] }\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := Gate([]*Policy{pols["p"]}, "r", nil, "", nil)
+	if code := serve(t, g, &session.Principal{Subject: "u", IdP: "staff"}); code != http.StatusOK {
+		t.Fatalf("listed IdP ⇒ 200, got %d", code)
+	}
+	if code := serve(t, g, &session.Principal{Subject: "u", IdP: "customers"}); code != http.StatusForbidden {
+		t.Fatalf("same subject from another IdP ⇒ 403, got %d", code)
+	}
+}
+
+// TestGateRegoKeyedOnIdP: input.idp is always defined, so a rego deny keyed on
+// it also fires for an anonymous request.
+func TestGateRegoKeyedOnIdP(t *testing.T) {
+	const staffOnly = `package hog.authz
+import rego.v1
+
+deny contains msg if {
+	input.idp != "staff"
+	msg := "staff only"
+}
+`
+	dir := writeRego(t, staffOnly)
+	pols, err := Compile(context.Background(), []config.Resource{
+		policyResource(t, "  rego: { path: "+dir+" }\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := Gate([]*Policy{pols["p"]}, "r", nil, "", nil)
+	if code := serve(t, g, nil); code != http.StatusForbidden {
+		t.Fatalf("anonymous ⇒ 403, got %d", code)
+	}
+	if code := serve(t, g, &session.Principal{Subject: "u", IdP: "customers"}); code != http.StatusForbidden {
+		t.Fatalf("wrong IdP ⇒ 403, got %d", code)
+	}
+	if code := serve(t, g, &session.Principal{Subject: "u", IdP: "staff"}); code != http.StatusOK {
+		t.Fatalf("staff ⇒ 200, got %d", code)
+	}
+}
+
 // TestGateDenyRecordsSpanEvent asserts a denied request records an
 // authz.deny span event carrying an authz.policy attribute, so operators can
 // see denials in traces (not just logs).

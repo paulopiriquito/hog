@@ -1,5 +1,5 @@
-// Package authz is HOG's authorization layer: a built-in claim/group rule and an
-// embedded OPA/Rego engine, composed into named policies referenced by routes.
+// Package authz is HOG's authorization layer: a built-in require rule (issuing
+// IdP, groups, claims) and an embedded OPA/Rego engine, composed into named policies referenced by routes.
 // It is the only package that imports open-policy-agent/opa.
 package authz
 

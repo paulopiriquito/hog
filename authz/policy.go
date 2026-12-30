@@ -3,6 +3,7 @@ package authz
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/paulopiriquito/hog/v2/config"
@@ -27,8 +28,8 @@ type policySpec struct {
 }
 
 // Compile parses + compiles every kind: Policy resource into a name→*Policy map.
-// Fail-fast: an empty policy (neither tier), an empty claim value list, a
-// duplicate name, or a bad .rego is an error.
+// Fail-fast: an empty policy (neither tier), an empty claim value list, an empty
+// idp list or IdP name, a duplicate name, or a bad .rego is an error.
 func Compile(ctx context.Context, resources []config.Resource) (map[string]*Policy, error) {
 	out := make(map[string]*Policy, len(resources))
 	for _, r := range resources {
@@ -48,6 +49,12 @@ func Compile(ctx context.Context, resources []config.Resource) (map[string]*Poli
 				if len(vals) == 0 {
 					return nil, fmt.Errorf("policy %q: claim %q has an empty value list (never satisfiable)", r.Metadata.Name, claim)
 				}
+			}
+			if spec.Require.IdP != nil && len(spec.Require.IdP) == 0 {
+				return nil, fmt.Errorf("policy %q: idp has an empty value list — remove it or name an IdP", r.Metadata.Name)
+			}
+			if slices.Contains(spec.Require.IdP, "") {
+				return nil, fmt.Errorf("policy %q: idp contains an empty name", r.Metadata.Name)
 			}
 		}
 		if _, dup := out[r.Metadata.Name]; dup {
