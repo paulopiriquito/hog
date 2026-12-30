@@ -76,7 +76,7 @@ func applyProjection(r *http.Request, p *session.Principal, proj *route.Projecti
 				continue
 			}
 			header := "X-User-" + c
-			if header == "X-User-Id" || header == groupsHeader {
+			if header == "X-User-Id" || header == "X-User-Idp" || header == groupsHeader {
 				continue
 			}
 			if !isScalar(v) {
@@ -88,6 +88,14 @@ func applyProjection(r *http.Request, p *session.Principal, proj *route.Projecti
 
 	// Trusted, un-clobberable values, written last so no claim can override them.
 	setHeaderSafe(r, "X-User-Id", p.Subject)
+
+	// The IdP that authenticated the principal. A subject is only unique within
+	// its IdP, so a backend serving users of several IdPs needs both. Always
+	// cleared first: a claim mapped onto this header must not stand in for it.
+	r.Header.Del("X-User-Idp")
+	if p.IdP != "" {
+		setHeaderSafe(r, "X-User-Idp", p.IdP)
+	}
 
 	// Groups header: always clear any inbound spoof; set only when groups exist.
 	r.Header.Del(groupsHeader)

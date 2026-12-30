@@ -233,3 +233,29 @@ func TestIssueAssertionStripsHeaderWhenNoPrincipal(t *testing.T) {
 		t.Fatalf("spoofed header must be stripped and nothing issued when there is no principal, got %q", gotHeader)
 	}
 }
+
+func TestAssertionGateEnrichmentKeepsIdP(t *testing.T) {
+	seed, pub := genAssertionKeys(t)
+	iss, err := NewAssertionIssuer("peer-hog", "k1", seed, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := iss.Mint(&session.Principal{Subject: "u-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := NewAssertionVerifier("peer-hog", map[string]ed25519.PublicKey{"k1": pub})
+
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set(DefaultAssertionHeader, token)
+	req = req.WithContext(session.WithPrincipal(req.Context(), &session.Principal{Subject: "u-1", IdP: "staff"}))
+
+	var gotP *session.Principal
+	var gotHeader string
+	chain.Compose(assertionProbe(&gotP, &gotHeader, DefaultAssertionHeader), AssertionGate(v, "", true, nil)).
+		ServeHTTP(httptest.NewRecorder(), req)
+
+	if gotP == nil || gotP.IdP != "staff" {
+		t.Fatalf("enriched principal must keep IdP, got %+v", gotP)
+	}
+}

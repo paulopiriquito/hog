@@ -60,6 +60,7 @@ func AssertionGate(v *AssertionVerifier, header string, requireBearer bool, logg
 					Groups:      a.Groups,
 					AccessToken: p.AccessToken,
 					SessionID:   p.SessionID,
+					IdP:         p.IdP,
 				}
 				r = r.WithContext(session.WithPrincipal(r.Context(), enriched))
 			case hasPrincipal:

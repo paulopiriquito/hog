@@ -194,3 +194,51 @@ func TestProjectionDeriveSkipsNonScalarClaim(t *testing.T) {
 		t.Fatalf("scalar claim still derived, got %q", got.Get("X-User-Email"))
 	}
 }
+
+func TestProjectionSetsIdPHeader(t *testing.T) {
+	var got http.Header
+	h := chain.Compose(headerEcho(&got), ProjectionGate(nil, "groups"))
+
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("X-User-Idp", "SPOOFED")
+	req = req.WithContext(session.WithPrincipal(req.Context(), &session.Principal{
+		Subject:  "u-1",
+		IdP:      "staff",
+		Passport: map[string]any{"idp": "claim-named-idp"}, // a claim must not override the trusted value
+	}))
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	if got.Get("X-User-Idp") != "staff" {
+		t.Fatalf("X-User-Idp = %q, want staff", got.Get("X-User-Idp"))
+	}
+}
+
+func TestProjectionIdPHeaderInOverrideMode(t *testing.T) {
+	var got http.Header
+	proj := &route.ProjectionConfig{Session: &route.SessionProjection{Claims: map[string]string{"email": "X-User-Idp"}}}
+	h := chain.Compose(headerEcho(&got), ProjectionGate(proj, "groups"))
+
+	req := httptest.NewRequest("GET", "/", nil)
+	req = req.WithContext(session.WithPrincipal(req.Context(), &session.Principal{
+		Subject: "u-1", IdP: "staff", Passport: map[string]any{"email": "a@b.co"},
+	}))
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	if got.Get("X-User-Idp") != "staff" {
+		t.Fatalf("X-User-Idp = %q: a claim mapped onto the reserved header must not win", got.Get("X-User-Idp"))
+	}
+}
+
+func TestProjectionOmitsIdPHeaderWhenUnknown(t *testing.T) {
+	var got http.Header
+	h := chain.Compose(headerEcho(&got), ProjectionGate(nil, "groups"))
+
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("X-User-Idp", "SPOOFED")
+	req = req.WithContext(session.WithPrincipal(req.Context(), &session.Principal{Subject: "u-1"}))
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	if v := got.Get("X-User-Idp"); v != "" {
+		t.Fatalf("X-User-Idp = %q, want it absent", v)
+	}
+}
