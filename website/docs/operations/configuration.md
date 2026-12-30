@@ -410,7 +410,7 @@ combine and evaluate; this table is the field reference.
 | `require` | mapping | — | Built-in group/claim/IdP rule. At least one of `require`/`rego` is required; an empty (no `groups`/`claims`/`idp`) `require` block is a config error. |
 | `require.groups` | []string | — | Any-of: the principal must belong to at least one listed group. |
 | `require.claims` | map[string]string\|[]string | — | All-of across keys; each value is a scalar or list (any-of within that claim). An empty value list is a config error. |
-| `require.idp` | string\|[]string | — | Any-of: the principal must have been authenticated by one of the listed `IdP` resources (by `metadata.name`). An empty list, an empty name, or a name that is not a configured `IdP` is a config error. |
+| `require.idp` | string\|[]string | — | Any-of: the principal must have been authenticated by one of the listed `IdP` resources (by `metadata.name`). An empty list, an empty name, a key present with no value (including an environment placeholder that expands to nothing), or a name that is not a configured `IdP` is a config error. |
 | `rego` | mapping | — | Embedded OPA/Rego rule. |
 | `rego.path` | string | — | Path (file or directory) to `.rego` source, resolved relative to where the config is loaded. Must define `deny` under `package hog.authz`. |
 

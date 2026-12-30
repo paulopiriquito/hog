@@ -388,7 +388,9 @@ What changes with more than one:
   `require.idp` in [authorization](authorization.md). One browser session
   holds one identity: signing in with a second provider replaces it. A
   session whose IdP is no longer a login-capable IdP in the config — removed
-  or renamed — is invalid, and that user signs in again.
+  or renamed — is invalid, and that user signs in again. That includes a
+  config from which every `IdP` resource was removed; a session that never
+  recorded an IdP keeps working on a gateway with no `IdP` resource.
 - **Bearer tokens go to the IdP that issues them.** The token's `iss` is
   read, unverified, only to pick the verifier; that verifier still checks
   signature, issuer, expiry and audience. A token from an issuer no `IdP`

@@ -58,7 +58,9 @@ empty, always-satisfied rule.
 `require.idp` is checked against the config at startup too: an empty list, an
 empty name, or a name that is not the `metadata.name` of a configured `IdP`
 fails the startup, so a typo'd IdP name is an error and not a policy that
-denies everyone. A principal with no IdP — one authenticated by an
+denies everyone. An `idp` key that is present with no value (`idp:` or
+`idp: ~`, which is also what an environment placeholder expanding to nothing
+produces) fails the startup as well; it is not read as "no constraint". A principal with no IdP — one authenticated by an
 [identity assertion](authentication.md#handing-identity-to-a-second-hog-instance)
 alone — never satisfies `require.idp`.
 

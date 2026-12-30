@@ -135,6 +135,8 @@ before proxying, and HOG rewrites the request before it reaches
 
 - **`X-User-Id`** — always present; the session subject. Never spoofable —
   HOG strips any inbound `X-User-*` header before injecting its own.
+- **`X-User-Idp: default`** — the `metadata.name` of the `IdP` that issued
+  the session.
 - **`X-User-Email`, `X-User-Name`, `X-User-Given-Name`, `X-User-Family-Name`**
   — one header per passport claim. The default claim set is `email`, `name`,
   `given_name`, `family_name`; configure a different set with `identity.claims`
