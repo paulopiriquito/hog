@@ -53,7 +53,8 @@ spec:
 | `scopes` | []string | `[openid, profile, email]` | Requested OAuth scopes. |
 | `pkce` | bool | `true` | Use PKCE (`S256`) on the authorization code flow. |
 
-Only one `IdP` resource is supported per config today.
+A config may declare several `IdP` resources — see
+[several identity providers](#several-identity-providers).
 
 ## 2. Configure the session
 
@@ -144,10 +145,10 @@ from `Gateway.spec.auth` (defaults shown):
 
 | Path | Default | Behavior |
 |---|---|---|
-| Login | `/auth/login` | Starts the OIDC Authorization Code flow (with PKCE if enabled); redirects to the IdP. |
-| Callback | derived from `IdP.spec.redirectURL`, else `/auth/callback` | Exchanges the code, verifies the ID token, fetches userinfo if the identity model needs it, and issues the session cookie. |
+| Login | `/auth/login` | Starts the OIDC Authorization Code flow (with PKCE if enabled); redirects to the IdP. With several IdPs, `?idp=<name>` picks one; without it the default IdP is used. An unknown name, or the name of a `verificationOnly` IdP, answers `400` — with a single IdP too. |
+| Callback | derived from each `IdP.spec.redirectURL`, else `/auth/callback` | Exchanges the code at the IdP the sign-in was started against, verifies the ID token, fetches userinfo if the identity model needs it, and issues the session cookie. One route per login-capable IdP. |
 | Logout | `/auth/logout` | **`POST` only** (a non-`POST` returns `405`). Clears the HOG session and redirects to `session.postLogoutRedirect` (default `/`). Same-origin: because it is an unsafe method, the gateway-wide [security stage](security.md) rejects a cross-origin logout — so trigger it with a same-origin `POST` (a form or `fetch('/auth/logout', { method: 'POST' })`), not a link. This is a HOG-only logout — it does not end the IdP's own session. |
-| Session info | `session.infoPath`, default `/auth/session` | `GET` → `200` with the public session view (subject, passport, groups, expiry — never tokens) if a valid session is present, else `401`. This is what your SPA polls to know who's logged in. |
+| Session info | `session.infoPath`, default `/auth/session` | `GET` → `200` with the public session view (subject, passport, groups, issuing `idp`, expiry — never tokens) if a valid session is present, else `401`. This is what your SPA polls to know who's logged in. |
 
 ```yaml
 spec:
@@ -165,6 +166,10 @@ ID by default) and projects it into the same identity shape the cookie flow
 produces. Cookie resolution always takes priority: if a valid session
 cookie is present, the Bearer header is ignored. Bearer is never evaluated
 on `app` routes.
+
+With one `IdP` configured, every Bearer token is handed to it. With
+several, the token's `iss` decides which one verifies it — see
+[several identity providers](#several-identity-providers).
 
 ### Providers whose access tokens are not ID tokens
 
@@ -244,7 +249,7 @@ Two configurations are refused at startup rather than left half-working:
 | Configuration | Why it fails |
 |---|---|
 | `verificationOnly: true` together with `clientSecret` or `redirectURL` | Neither is ever used, so accepting them would copy a credential into a workload that cannot spend it and name a route it does not serve. |
-| `verificationOnly: true` on a gateway that also configures `session` | The login flow's callback is the only thing in HOG that issues a session cookie. The two together describe a login that can never happen: no login, callback or logout endpoint would be mounted, and every protected `app` route would redirect to a path that 404s. |
+| `session` on a gateway where every `IdP` is `verificationOnly` | The login flow's callback is the only thing in HOG that issues a session cookie. The two together describe a login that can never happen: no login, callback or logout endpoint would be mounted, and every protected `app` route would redirect to a path that 404s. |
 
 The declaration is always explicit. HOG never infers it from a missing
 `session` block — adding a session to an existing config must not silently
@@ -305,6 +310,15 @@ The accepting instance verifies the signature and issuer and, by default
 its own Bearer check already authenticated — a header alone does not
 authenticate a request unless you explicitly set `requireBearer: false`.
 
+The assertion does not say which IdP authenticated the principal, and
+enrichment matches on the subject alone. An enriched principal keeps the IdP
+that verified its Bearer token. A principal authenticated by an assertion
+alone (`requireBearer: false`) has no IdP: backends get no `X-User-Idp`,
+`input.idp` is `""`, and a policy with `require.idp` denies it. With
+[several identity providers](#several-identity-providers) on the accepting
+instance, this assumes a subject is unique across them; carrying the IdP in
+the assertion is a planned follow-up.
+
 The assertion carries no audience and no unique id: any instance configured
 with the matching issuer and key accepts it, and a captured assertion can be
 replayed for the rest of its lifetime plus the 30-second clock-skew
@@ -315,6 +329,112 @@ re-deriving them: it is a trust relationship between two deployments you
 run, scoped by `issuer` and `keys`, not a substitute for authenticating the
 caller at the edge. See [design: authentication and
 sessions](../design/auth-model.md#the-identity-assertion) for the rationale.
+
+## Several identity providers
+
+One gateway can sign in users from more than one identity provider — staff
+from a corporate IdP and customers from a customer-identity IdP, say — by
+declaring one `IdP` resource per provider. Each is identified by its
+`metadata.name`:
+
+```yaml
+kind: Gateway
+metadata: { name: my-gateway }
+spec:
+  session:
+    key: ${SESSION_KEY}
+  auth:
+    defaultIdP: staff   # optional
+---
+kind: IdP
+metadata: { name: staff }
+spec:
+  type: oidc
+  issuer: https://staff-idp.example.com
+  clientID: ${STAFF_CLIENT_ID}
+  clientSecret: ${STAFF_CLIENT_SECRET}
+  redirectURL: https://app.example.com/auth/callback/staff
+---
+kind: IdP
+metadata: { name: customers }
+spec:
+  type: oidc
+  issuer: https://customers-idp.example.com
+  clientID: ${CUSTOMERS_CLIENT_ID}
+  clientSecret: ${CUSTOMERS_CLIENT_SECRET}
+  redirectURL: https://app.example.com/auth/callback/customers
+```
+
+What changes with more than one:
+
+- **Names are required and unique.** Two `IdP` resources with the same
+  `metadata.name` fail the startup.
+- **Each login-capable IdP needs its own `redirectURL` path.** That path is
+  the IdP's callback route, and it is how HOG knows which provider a response
+  came from; two IdPs on one path fail the startup — including two that both
+  omit a usable `redirectURL` path and so default to `/auth/callback`.
+  Register the matching redirect URI with each provider.
+- **The frontend chooses the provider.** Link to `/auth/login?idp=staff` or
+  `/auth/login?idp=customers` (both accept `return_to`). A login without
+  `idp` — including the redirect of an unauthenticated visitor from a
+  protected app route — uses `auth.defaultIdP`, or the first login-capable
+  IdP in the config when that is unset. A name that is not a login-capable
+  IdP answers `400`.
+- **A sign-in is bound to its provider.** The sealed login state records the
+  IdP it was started against, and a callback only accepts state issued for
+  its own IdP, so one provider's authorization code is never sent to another.
+- **The session records who issued it.** It appears as `idp` in
+  `GET /auth/session`, as `X-User-Idp` to backends, and as `input.idp` /
+  `require.idp` in [authorization](authorization.md). One browser session
+  holds one identity: signing in with a second provider replaces it. A
+  session whose IdP is no longer a login-capable IdP in the config — removed
+  or renamed — is invalid, and that user signs in again.
+- **Bearer tokens go to the IdP that issues them.** The token's `iss` is
+  read, unverified, only to pick the verifier; that verifier still checks
+  signature, issuer, expiry and audience. A token from an issuer no `IdP`
+  declares is `401`. A custom connector that does not declare an issuer is
+  tried for every token, in config order.
+- **Silent refresh** (with a [`stateProvider`](scaling.md#session-state))
+  uses the IdP that issued the session.
+
+!!! warning "A subject is only unique within its IdP"
+    Two providers can issue the same `sub`, or the same email, for different
+    people. A policy or backend that identifies someone by subject or by a
+    provider-specific claim must also check the IdP — `require.idp` in a
+    policy, `X-User-Idp` in a backend.
+
+`X-User-Idp` carries the IdP's `metadata.name`. Like `X-User-Id`, it is
+written by HOG after every other identity header, so neither a claim mapping
+nor the groups header can set or replace it. It is absent when the principal
+has no IdP, which is the case for one authenticated by an
+[identity assertion](#handing-identity-to-a-second-hog-instance) alone.
+
+`Gateway.spec.identity` (`claims`, `groups`, `subjectClaim`, `userInfo`) is
+shared by every IdP. `subjectClaim` falls back to `sub` when the claim is
+absent, and a group source a provider does not send yields no groups, so one
+block usually serves two providers.
+
+A `verificationOnly` IdP can sit beside login-capable ones: it verifies
+Bearer tokens and is never offered for login. A `session` block needs at
+least one IdP that can log users in.
+
+`auth.defaultIdP` is checked at startup: it must name a configured `IdP`
+that is not `verificationOnly`. So is every `require.idp` in a `Policy` — a
+name that is not a configured `IdP` fails the startup.
+
+### Upgrading a single-IdP gateway
+
+Upgrading a single-IdP gateway changes nothing: the endpoints, the cookie and
+the callback path are the same, and existing sessions stay valid. Sessions
+and sign-ins from before the upgrade carry no `idp`, and HOG attributes them
+to the IdP only while exactly one login-capable IdP is configured:
+
+- A sign-in in flight across the upgrade completes.
+- When a second login-capable IdP is added later, sessions issued before the
+  upgrade are no longer accepted and those users sign in again; sessions
+  issued after it are unaffected. With a `stateProvider`, a pre-upgrade
+  session that has been silently refreshed since the upgrade had its IdP
+  stored at that refresh and stays valid.
 
 ## A complete worked example
 

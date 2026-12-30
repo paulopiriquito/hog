@@ -55,7 +55,8 @@ configurable so operators can tune the trade-off.
 ## Two views of identity
 
 HOG keeps two identity shapes. **`PublicView`** is what the SPA sees from
-the session-info endpoint — subject, passport claims, groups, expiry — never
+the session-info endpoint — subject, passport claims, groups, the issuing
+IdP, expiry — never
 tokens or the fingerprint. **`Principal`** is the server-side view on the
 request context, read by the authorization gate, the reverse proxy, and
 plugins; it carries the access token but never the refresh token or
@@ -111,6 +112,40 @@ is deliberate rather than inferred from the missing `session` block: adding a
 session later must change what a configuration does, not what its existing
 `IdP` resource already meant.
 
+## Several identity providers
+
+A gateway can declare several `IdP` resources. Three choices keep that from
+weakening what a single one guarantees.
+
+**The callback path identifies the provider, and the login state is bound to
+it.** Each login-capable IdP has its own callback route, the path of its
+`redirectURL`, and the sealed login state records the IdP the sign-in was
+started against. A callback redeems only state issued for its own IdP. This
+is the defence against IdP mix-up, the attack RFC 9207 addresses: without
+it, a response from one provider could be completed against another, and one
+provider's authorization code would be sent to the other's token endpoint.
+Binding by path needs nothing from the provider, so it holds for providers
+that do not return an `iss` parameter in the authorization response.
+
+**A session carries exactly one identity and names its IdP.** A subject is
+only unique within its issuer: two providers can issue the same `sub` for
+different people. So the IdP's `metadata.name` travels with the subject
+everywhere the subject goes — the session, the `Principal`, `X-User-Idp`,
+and `input.idp` / `require.idp` in authorization — and signing in with a
+second provider replaces the session; it does not add to it. A session whose
+IdP the config no longer declares is invalid.
+
+**A Bearer token's unverified `iss` selects a verifier; it never substitutes
+for verification.** With several IdPs, HOG reads `iss` from the token before
+checking anything, only to decide which connector to ask. That connector
+then performs the full check — signature, issuer, expiry, audience — so a
+forged `iss` picks a verifier that rejects the token. With one IdP there is
+nothing to select, and every token goes to it.
+
+The identity assertion does not carry the IdP yet. An assertion enriches a
+principal by subject alone, and a principal authenticated by an assertion
+alone has no IdP.
+
 ## Pluggable session state
 
 The session cookie's contents depend on which state provider is configured:
@@ -141,10 +176,12 @@ layer needs to know which one is active.
 Before a request reaches a backend, HOG strips every inbound `X-User-*`
 header — unconditionally, even unauthenticated — so a client can never
 smuggle identity past the gateway. If a `Principal` was resolved, HOG then
-injects its own: `X-User-Id` always, one header per persisted passport
-claim, and a groups header (default `X-User-Groups`) if groups are
-configured. This strip-then-inject order is what makes the header set
-trustworthy for backends to consume directly.
+injects its own: `X-User-Id` always, `X-User-Idp` naming the IdP that
+authenticated the principal, one header per persisted passport claim, and a
+groups header (default `X-User-Groups`) if groups are configured. This
+strip-then-inject order is what makes the header set trustworthy for
+backends to consume directly. `X-User-Id` and `X-User-Idp` are written last,
+so no claim mapping or groups header can stand in for either.
 
 Backends never receive HOG's own session or login cookies by default (the
 `Cookie` header is stripped before proxying, with an explicit opt-in to pass
@@ -187,6 +224,11 @@ you operate and have chosen to connect this way, not an independent
 authentication check. Binding it to an already-authenticated principal by
 default keeps that trust relationship from becoming, by itself, a way to
 authenticate a request that reached the downstream instance directly.
+
+The assertion names a subject, not the IdP that issued it. Where the
+accepting instance configures several IdPs, matching on the subject alone
+assumes subjects are unique across them; carrying the IdP in the assertion
+is a planned follow-up.
 
 See [operations: authentication](../operations/authentication.md) for
 configuration details.

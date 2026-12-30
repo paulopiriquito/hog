@@ -35,7 +35,7 @@ The top-level `kind` values a config document can declare are:
 | `Route` | many | binds a path pattern to a terminal handler |
 | `RouteGroup` | many | applies shared type/auth/projection/authorize to routes by selector |
 | `Policy` | many | a named authorization rule, referenced by routes/groups |
-| `IdP` | zero or one (today) | the OpenID Connect provider |
+| `IdP` | many | an OpenID Connect provider, identified by its `metadata.name` |
 | `RequestPlugin` | many | a developer middleware in the pre-terminal slot |
 | `ResponsePlugin` | many | a developer middleware in the post-terminal slot |
 | `Telemetry` | zero or one | logging, tracing, and access-log settings (defaulted when absent) |

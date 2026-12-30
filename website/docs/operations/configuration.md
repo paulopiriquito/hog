@@ -42,8 +42,8 @@ spec:
 
 A config must contain **exactly one** `Gateway` resource and **at most one**
 `Telemetry` resource; any number of `Route`, `RouteGroup`, `Policy`,
-`RequestPlugin`, and `ResponsePlugin` resources; and **at most one** `IdP`
-resource (multi-IdP is not yet supported).
+`RequestPlugin`, and `ResponsePlugin` resources; and any number of `IdP`
+resources, each with a unique `metadata.name`.
 
 ---
 
@@ -170,7 +170,7 @@ auth. Omitting the block uses the defaults below.
 | `groups.source` | string | — | The userinfo/token claim holding the group-DN array (e.g. `isMemberOf`). |
 | `groups.match` | []string | — | Case-insensitive substring patterns; only DNs containing at least one are kept. **A group with no `match` entries never matches anything** — set at least one pattern for `groups` to have any effect. |
 | `groups.render` | string | `cn` | `cn` (extract the `cn=` component) or `dn` (keep the whole DN). |
-| `groups.as` | string | `groups` | The session field / default projected-header name for the rendered group list. |
+| `groups.as` | string | `groups` | The session field / default projected-header name for the rendered group list. `id` and `idp` would name the trusted `X-User-Id` and `X-User-Idp` headers; with either, no groups header is written. |
 | `groups.strip` | []string | — | Case-insensitive prefixes removed from each rendered group value; the first matching prefix wins. An empty list leaves values unchanged. |
 | `userInfo` | string | `auto` | `auto` (fetch userinfo only if the token is missing a configured claim/group source), `always`, or `never`. |
 | `subjectClaim` | string | `sub` | Claim that becomes the principal subject (`X-User-Id`) on both the cookie and the Bearer paths. Userinfo wins over the token when both carry the claim; if the claim is absent or not a string, the token's own `sub` is used instead — the subject is never silently empty. Set this for providers whose access tokens carry no `sub`. |
@@ -226,17 +226,23 @@ spec:
 
 ### Gateway: `auth`
 
-Endpoint paths for the browser login flow. Only meaningful (and only mounted)
-when both `session` and an `IdP` resource are configured.
+Endpoint paths for the browser login flow, and the default IdP. The endpoints
+are only mounted when both `session` and an `IdP` resource are configured, but
+the block is parsed and checked on every gateway: a malformed `auth` block
+fails the startup even where there is no `session`.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `loginPath` | string | `/auth/login` | Starts the OIDC flow; redirects to the IdP. |
 | `logoutPath` | string | `/auth/logout` | **`POST`-only** endpoint that clears the HOG session and redirects to `session.postLogoutRedirect`. A non-`POST` returns `405`; a cross-origin `POST` is rejected by the security stage. |
+| `defaultIdP` | string | first login-capable IdP in document order | `metadata.name` of the IdP a login without an `idp` parameter runs against. Must name a configured IdP that is not `verificationOnly`; anything else, including setting it in a config with no `IdP` resource, fails the startup. See [several identity providers](authentication.md#several-identity-providers). |
 
-The callback path is **not** set here — it's derived from the `IdP`
-resource's `redirectURL` path (default `/auth/callback` if none is
-configured or it can't be parsed). See [authentication](authentication.md).
+The callback path is **not** set here — each login-capable IdP's callback is
+derived from its own `redirectURL` path (default `/auth/callback` if none is
+configured or it can't be parsed). Two IdPs resolving to the same callback
+path fail the startup, and so does a callback path equal to the login, logout
+or session-info path or to a route's `match`. See
+[authentication](authentication.md).
 
 ```yaml
 spec:
@@ -337,6 +343,11 @@ spec:
 | `session.groups.header` | string | Overrides the groups header name (default derives from `identity.groups.as`, e.g. `X-User-Groups`). |
 | `request` | mapping | Reserved; decodes but has no effect yet. |
 
+Two headers are not configurable. `X-User-Id` (the subject) and `X-User-Idp`
+(the `metadata.name` of the IdP that authenticated the principal, absent when
+it has none) are written last, so a `session.claims` mapping onto either has no
+effect, and a groups header named either is not written at all.
+
 ```yaml
 spec:
   access:
@@ -396,9 +407,10 @@ combine and evaluate; this table is the field reference.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `require` | mapping | — | Built-in group/claim rule. At least one of `require`/`rego` is required; an empty (no `groups`/`claims`) `require` block is a config error. |
+| `require` | mapping | — | Built-in group/claim/IdP rule. At least one of `require`/`rego` is required; an empty (no `groups`/`claims`/`idp`) `require` block is a config error. |
 | `require.groups` | []string | — | Any-of: the principal must belong to at least one listed group. |
 | `require.claims` | map[string]string\|[]string | — | All-of across keys; each value is a scalar or list (any-of within that claim). An empty value list is a config error. |
+| `require.idp` | string\|[]string | — | Any-of: the principal must have been authenticated by one of the listed `IdP` resources (by `metadata.name`). An empty list, an empty name, or a name that is not a configured `IdP` is a config error. |
 | `rego` | mapping | — | Embedded OPA/Rego rule. |
 | `rego.path` | string | — | Path (file or directory) to `.rego` source, resolved relative to where the config is loaded. Must define `deny` under `package hog.authz`. |
 
@@ -738,7 +750,7 @@ spec:
 
 ---
 # -----------------------------------------------------------------------------
-# IdP — the OIDC connector. HOG supports exactly one active IdP today.
+# IdP — the OIDC connector. A config may declare several, each with its own name.
 # -----------------------------------------------------------------------------
 apiVersion: hog.dev/v1
 kind: IdP
@@ -1020,6 +1032,9 @@ spec:
     # that claim). Uncomment to additionally require a claim match:
     # claims:
     #   tier: [gold, platinum]
+    # Any-of: the principal must have been authenticated by one of the
+    # listed IdP resources (by metadata.name). Uncomment to require it:
+    # idp: [default]
 
 ---
 # -----------------------------------------------------------------------------

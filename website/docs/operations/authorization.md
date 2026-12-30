@@ -35,10 +35,32 @@ spec:
       tier: [gold, platinum]
 ```
 
-A `require` block with neither `groups` nor `claims` is a **config error at
-startup**, not a silent allow-all — this also catches a typo'd field name
-(e.g. `group:` instead of `groups:`), which would otherwise decode to an
+- `idp` — any-of: the principal must have been authenticated by one of the
+  listed `IdP` resources. Use it to keep an area of the app to one population
+  when the gateway signs in users from
+  [several identity providers](authentication.md#several-identity-providers):
+
+```yaml
+kind: Policy
+metadata: { name: staff-only }
+spec:
+  require:
+    idp: [staff]
+```
+
+The three combine as all-of: a `require` with `idp` and `groups` needs both.
+
+A `require` block with none of `groups`, `claims` and `idp` is a **config
+error at startup**, not a silent allow-all — this also catches a typo'd field
+name (e.g. `group:` instead of `groups:`), which would otherwise decode to an
 empty, always-satisfied rule.
+
+`require.idp` is checked against the config at startup too: an empty list, an
+empty name, or a name that is not the `metadata.name` of a configured `IdP`
+fails the startup, so a typo'd IdP name is an error and not a policy that
+denies everyone. A principal with no IdP — one authenticated by an
+[identity assertion](authentication.md#handing-identity-to-a-second-hog-instance)
+alone — never satisfies `require.idp`.
 
 ## Apply it to a route
 
@@ -112,6 +134,7 @@ errors rather than a policy that silently evaluates to "no denies."
 | `input.subject` | The principal's subject (`""` if unauthenticated). |
 | `input.groups` | The principal's projected groups (`[]` if none/unauthenticated). |
 | `input.claims` | The principal's passport claims (`{}` if none/unauthenticated). |
+| `input.idp` | The `metadata.name` of the IdP that authenticated the principal (`""` if unauthenticated, or if the principal has no IdP). |
 | `input.request.method` | HTTP method. |
 | `input.request.path` | Request path. |
 | `input.request.route` | The matched `net/http` pattern. |
@@ -122,6 +145,10 @@ These keys are always present (empty rather than omitted for an
 unauthenticated request), so a Rego rule like `not "admins" in input.groups`
 evaluates as expected instead of becoming undefined. The principal's access
 token is never included in `input`.
+
+HOG cannot check an IdP name written inside Rego. A rule comparing
+`input.idp` to a name that matches no configured `IdP` loads without error and
+simply never matches — unlike `require.idp`, where that is a startup error.
 
 ## How a decision is reached
 
@@ -173,6 +200,23 @@ the page as a browser would) drops the original request's body — one more
 reason a service route always keeps the 403 instead. The deny is still
 logged and recorded as the `authz.deny` span event exactly as it is without
 a redirect configured; only the response changes.
+
+To send a visitor who is anonymous, or signed in with the wrong provider, to a
+specific provider's login from an app route, combine a public route, a
+`require.idp` policy and `onDeny`:
+
+```yaml
+kind: Route
+metadata: { name: staff-area }
+spec:
+  match: /staff/
+  handler: { type: static, dir: /srv/staff }
+  access:
+    auth: public
+    authorize: [staff-only]
+    onDeny:
+      redirect: /auth/login?idp=staff&return_to=/staff/
+```
 
 See [troubleshooting](troubleshooting.md#403-forbidden-from-a-policy) for
 diagnosing an unexpected `403`, and

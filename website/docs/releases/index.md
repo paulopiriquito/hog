@@ -2,6 +2,9 @@
 
 Release notes and upgrade guidance for HOG.
 
+- [**HOG v2.4.0**](v2.4.0.md) — one gateway can sign in users from several
+  identity providers: any number of `IdP` resources, a login that picks one by
+  name, and the issuing IdP on the session and in authorization.
 - [**HOG v2.3.1**](v2.3.1.md) — only a navigation starts a sign-in, each
   sign-in carries its own login cookie, and a callback that lost its sign-in
   sends a person who is already signed in on to the app.
