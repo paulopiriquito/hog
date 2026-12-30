@@ -11,11 +11,15 @@ import (
 type Config struct {
 	LoginPath  string
 	LogoutPath string
+	// DefaultIdP names the IdP a login without an idp parameter runs against.
+	// Empty selects the first login-capable IdP in document order.
+	DefaultIdP string
 }
 
 type rawConfig struct {
 	LoginPath  string `yaml:"loginPath"`
 	LogoutPath string `yaml:"logoutPath"`
+	DefaultIdP string `yaml:"defaultIdP"`
 }
 
 // FromYAML parses the auth block (a zero node ⇒ all defaults).
@@ -29,6 +33,7 @@ func FromYAML(node yaml.Node) (Config, error) {
 	c := Config{
 		LoginPath:  orDefault(raw.LoginPath, "/auth/login"),
 		LogoutPath: orDefault(raw.LogoutPath, "/auth/logout"),
+		DefaultIdP: raw.DefaultIdP,
 	}
 	return c, nil
 }

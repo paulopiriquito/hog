@@ -222,7 +222,109 @@ spec: { type: oidc, issuer: `+fakeIssuer(t)+`, clientID: c, clientSecret: s, red
 	}
 }
 
-func TestBuildRejectsMultipleIdP(t *testing.T) {
+func registerEchoIdP(reg *registry.Registry) {
+	reg.Register(config.KindTerminalHandler, "echo-idp", func(string, registry.RawConfig) (any, error) {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, r.Header.Get("X-User-Id")+"|"+r.Header.Get("X-User-Idp"))
+		}), nil
+	})
+}
+
+// twoIdPGateway returns a session-enabled config with IdPs "a" and "b".
+func twoIdPGateway(issA, issB, authBlock string) string {
+	return `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  session:
+    key: "` + testKey + `"
+` + authBlock + `
+---
+kind: IdP
+metadata: { name: a }
+spec: { type: oidc, issuer: ` + issA + `, clientID: c, clientSecret: s, redirectURL: https://app.example/auth/callback/a }
+---
+kind: IdP
+metadata: { name: b }
+spec: { type: oidc, issuer: ` + issB + `, clientID: c, clientSecret: s, redirectURL: https://app.example/auth/callback/b }
+`
+}
+
+func loginRedirect(t *testing.T, a *App, target string) (int, string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", target, nil)
+	req.Header.Set("User-Agent", "UA")
+	a.Handler.ServeHTTP(rec, req)
+	return rec.Code, rec.Header().Get("Location")
+}
+
+func TestBuildAcceptsSeveralIdPs(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	issA, issB := fakeIssuer(t), fakeIssuer(t)
+	cfg, err := Parse(mustDecode(t, twoIdPGateway(issA, issB, "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Build(cfg, reg, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if a.IdPs == nil || a.IdPs.Len() != 2 {
+		t.Fatalf("App.IdPs = %v, want two IdPs", a.IdPs)
+	}
+	if a.IdP == nil {
+		t.Fatal("App.IdP (the default IdP) not set")
+	}
+	if code, loc := loginRedirect(t, a, "/auth/login"); code != http.StatusFound || !strings.HasPrefix(loc, issA) {
+		t.Fatalf("/auth/login → %d %s, want a redirect to IdP a (%s)", code, loc, issA)
+	}
+	if code, loc := loginRedirect(t, a, "/auth/login?idp=b"); code != http.StatusFound || !strings.HasPrefix(loc, issB) {
+		t.Fatalf("/auth/login?idp=b → %d %s, want a redirect to IdP b (%s)", code, loc, issB)
+	}
+	if code, _ := loginRedirect(t, a, "/auth/login?idp=nope"); code != http.StatusBadRequest {
+		t.Fatalf("/auth/login?idp=nope → %d, want 400", code)
+	}
+	// Each IdP's callback is mounted at its own redirectURL path: without a
+	// login cookie it answers 400, never 404.
+	for _, p := range []string{"/auth/callback/a", "/auth/callback/b"} {
+		rec := httptest.NewRecorder()
+		a.Handler.ServeHTTP(rec, httptest.NewRequest("GET", p+"?state=x&code=y", nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s → %d, want 400 (mounted, no login cookie)", p, rec.Code)
+		}
+	}
+}
+
+func TestBuildDefaultIdP(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	issA, issB := fakeIssuer(t), fakeIssuer(t)
+	cfg, err := Parse(mustDecode(t, twoIdPGateway(issA, issB, "  auth: { defaultIdP: b }")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Build(cfg, reg, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if code, loc := loginRedirect(t, a, "/auth/login"); code != http.StatusFound || !strings.HasPrefix(loc, issB) {
+		t.Fatalf("/auth/login → %d %s, want the default IdP b (%s)", code, loc, issB)
+	}
+
+	cfg, err = Parse(mustDecode(t, twoIdPGateway(issA, issB, "  auth: { defaultIdP: nope }")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Build(cfg, reg, nil); err == nil || !strings.Contains(err.Error(), "defaultIdP") {
+		t.Fatalf("Build err = %v, want an unknown-defaultIdP error", err)
+	}
+}
+
+func TestBuildRejectsDuplicateIdPName(t *testing.T) {
 	reg := registry.New()
 	terminal.Register(reg)
 	idp.Register(reg)
@@ -233,18 +335,153 @@ metadata: { name: hog }
 spec: {}
 ---
 kind: IdP
-metadata: { name: a }
-spec: { type: oidc, issuer: `+iss+`, clientID: c, clientSecret: s, redirectURL: https://app/cb }
+metadata: { name: corp }
+spec: { type: oidc, issuer: `+iss+`, clientID: c, clientSecret: s, redirectURL: https://app/cb/1 }
 ---
 kind: IdP
-metadata: { name: b }
-spec: { type: oidc, issuer: `+iss+`, clientID: c, clientSecret: s, redirectURL: https://app/cb }
+metadata: { name: corp }
+spec: { type: oidc, issuer: `+iss+`, clientID: d, clientSecret: s, redirectURL: https://app/cb/2 }
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Build(cfg, reg, nil); err == nil {
-		t.Fatal("want error for multiple IdP resources")
+	if _, err := Build(cfg, reg, nil); err == nil || !strings.Contains(err.Error(), "duplicate IdP name") {
+		t.Fatalf("Build err = %v, want a duplicate-name error", err)
+	}
+}
+
+func TestBuildRejectsSharedCallbackPath(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	issA, issB := fakeIssuer(t), fakeIssuer(t)
+	shared := strings.ReplaceAll(twoIdPGateway(issA, issB, ""), "/auth/callback/a", "/auth/callback/b")
+	cfg, err := Parse(mustDecode(t, shared))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Build(cfg, reg, nil)
+	if err == nil || !strings.Contains(err.Error(), "callback path") {
+		t.Fatalf("Build err = %v, want a shared-callback-path error", err)
+	}
+}
+
+func TestBuildBearerRoutedToIssuingIdP(t *testing.T) {
+	reg := registry.New()
+	registerEchoIdP(reg)
+	idp.Register(reg)
+	issA, _ := newBearerIdP(t, "c")
+	issB, signB := newBearerIdP(t, "c")
+	cfg, err := Parse(mustDecode(t, `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  identity: { claims: [], userInfo: never }
+---
+kind: IdP
+metadata: { name: a }
+spec: { type: oidc, issuer: `+issA+`, clientID: c, clientSecret: s, redirectURL: https://app/cb/a }
+---
+kind: IdP
+metadata: { name: b }
+spec: { type: oidc, issuer: `+issB+`, clientID: c, clientSecret: s, redirectURL: https://app/cb/b }
+---
+kind: Policy
+metadata: { name: from-a }
+spec: { require: { idp: [a] } }
+---
+kind: Route
+metadata: { name: api }
+spec: { match: /api/, type: service, handler: { type: echo-idp } }
+---
+kind: Route
+metadata: { name: a-only }
+spec: { match: /a-only/, type: service, handler: { type: echo-idp }, access: { authorize: [from-a] } }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Build(cfg, reg, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer "+signB(nil))
+		a.Handler.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := get("/api/"); rec.Code != http.StatusOK || rec.Body.String() != "user-123|b" {
+		t.Fatalf("/api/ → %d %q, want 200 user-123|b", rec.Code, rec.Body.String())
+	}
+	if rec := get("/a-only/"); rec.Code != http.StatusForbidden {
+		t.Fatalf("/a-only/ with a token from b → %d, want 403", rec.Code)
+	}
+}
+
+func TestBuildSessionNeedsALoginCapableIdP(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	issA, issB := fakeIssuer(t), fakeIssuer(t)
+	cfg, err := Parse(mustDecode(t, `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  session:
+    key: "`+testKey+`"
+---
+kind: IdP
+metadata: { name: a }
+spec: { type: oidc, verificationOnly: true, issuer: `+issA+`, clientID: c }
+---
+kind: IdP
+metadata: { name: b }
+spec: { type: oidc, verificationOnly: true, issuer: `+issB+`, clientID: c }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Build(cfg, reg, nil); err == nil || !strings.Contains(err.Error(), "verificationOnly") {
+		t.Fatalf("Build err = %v, want the verificationOnly+session refusal", err)
+	}
+}
+
+// A verification-only IdP may sit beside a login-capable one: the session is
+// served by the latter, the former only verifies Bearer tokens.
+func TestBuildVerificationOnlyBesideLoginIdP(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	issA, issB := fakeIssuer(t), fakeIssuer(t)
+	cfg, err := Parse(mustDecode(t, `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  session:
+    key: "`+testKey+`"
+---
+kind: IdP
+metadata: { name: partners }
+spec: { type: oidc, verificationOnly: true, issuer: `+issA+`, clientID: c }
+---
+kind: IdP
+metadata: { name: staff }
+spec: { type: oidc, issuer: `+issB+`, clientID: c, clientSecret: s, redirectURL: https://app.example/auth/callback }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Build(cfg, reg, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if code, loc := loginRedirect(t, a, "/auth/login"); code != http.StatusFound || !strings.HasPrefix(loc, issB) {
+		t.Fatalf("/auth/login → %d %s, want the only login-capable IdP (%s)", code, loc, issB)
+	}
+	if code, _ := loginRedirect(t, a, "/auth/login?idp=partners"); code != http.StatusBadRequest {
+		t.Fatalf("/auth/login?idp=partners → %d, want 400", code)
 	}
 }
 

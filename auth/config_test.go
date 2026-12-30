@@ -63,3 +63,17 @@ func TestNeedsUserInfo(t *testing.T) {
 		t.Error("never ⇒ no fetch")
 	}
 }
+
+func TestFromYAMLDefaultIdP(t *testing.T) {
+	var n yaml.Node
+	if err := yaml.Unmarshal([]byte("defaultIdP: customers"), &n); err != nil {
+		t.Fatal(err)
+	}
+	c, err := FromYAML(*n.Content[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.DefaultIdP != "customers" || c.LoginPath != "/auth/login" {
+		t.Fatalf("config = %+v", c)
+	}
+}
