@@ -18,6 +18,7 @@ type sessionView struct {
 	Subject  string         `json:"subject"`
 	Passport map[string]any `json:"passport"`
 	Groups   []string       `json:"groups"`
+	IdP      string         `json:"idp"`
 }
 
 // echoResponse mirrors the e2e backend's echo shape (see tests/e2e/backend/main.go):
@@ -225,4 +226,39 @@ func TestBackendAndSecurity(t *testing.T) {
 	agg := decodeJSON[map[string]map[string]int](t, aggResp)
 	require.Equal(t, 1, agg["one"]["v"])
 	require.Equal(t, 2, agg["two"]["v"])
+}
+
+// TestMultiIdPLogin signs in through each of the two configured providers in
+// turn and checks the session reports which one issued it: the default IdP
+// (dex, first in the config) when no idp parameter is given, and dex2 when the
+// login names it. Signing in with the second provider replaces the session.
+func TestMultiIdPLogin(t *testing.T) {
+	requireStack(t)
+
+	ctx, cancel := browser(t)
+	defer cancel()
+	ctx, tcancel := context.WithTimeout(ctx, 120*time.Second)
+	defer tcancel()
+
+	sessionIdP := func() string {
+		t.Helper()
+		client, err := authenticatedClient(ctx)
+		require.NoError(t, err)
+		resp, err := client.Get(appOrigin + "/auth/session")
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return decodeJSON[sessionView](t, resp).IdP
+	}
+
+	require.NoError(t, login(ctx), "login via the default IdP")
+	require.Equal(t, "dex", sessionIdP(), "a login without an idp parameter uses the first IdP in the config")
+
+	require.NoError(t, chromedp.Run(ctx, chromedp.Navigate(appOrigin+"/auth/login?idp=dex2&return_to=/app")))
+	require.NoError(t, waitLocation(ctx, appOrigin+"/app", 15*time.Second), "login via dex2")
+	require.Equal(t, "dex2", sessionIdP(), "the session must record the IdP that issued it")
+
+	unknown, err := httpClient().Get(appOrigin + "/auth/login?idp=nope")
+	require.NoError(t, err)
+	unknown.Body.Close()
+	require.Equal(t, http.StatusBadRequest, unknown.StatusCode, "an unknown IdP name must not start a sign-in")
 }

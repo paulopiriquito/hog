@@ -1,0 +1,17 @@
+issuer: http://dex2.hog.localhost:5557
+storage: { type: memory }
+web: { http: 0.0.0.0:5557 }
+oauth2: { skipApprovalScreen: true }
+staticClients:
+  - id: hog
+    secret: hog-secret
+    name: HOG
+    redirectURIs: ["https://app.hog.localhost:8443/auth/callback/dex2"]
+# Same headless mockCallback connector as dex/config.yaml: it auto-authenticates
+# as kilgore@kilgore.trout with groups ["authors"]. The two providers issue the
+# same identity on purpose — what tells them apart is the issuer, which is what
+# the multi-IdP test asserts on.
+connectors:
+  - type: mockCallback
+    id: mock
+    name: Mock
