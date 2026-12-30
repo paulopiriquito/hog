@@ -63,6 +63,8 @@ func makeSession(cfg Config, idt *idp.Identity, userinfo map[string]any, tok *id
 // session sealed before sessions recorded their IdP carries none: it is
 // attributed to the sole known IdP when there is exactly one, and refused
 // otherwise, because it cannot be told which provider vouched for the subject.
+// In the server-side (state) manager the attribution may be persisted by the
+// next silent refresh.
 func admitIdP(cfg Config, s *Session) bool {
 	if len(cfg.KnownIdPs) == 0 {
 		return true

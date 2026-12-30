@@ -218,6 +218,20 @@ func issueExpiringAT(t *testing.T, m Manager) []*http.Cookie {
 	return wr.Result().Cookies()
 }
 
+// issueExpiringATFrom is issueExpiringAT for a session issued by a named IdP.
+func issueExpiringATFrom(t *testing.T, m Manager, provider string) *http.Cookie {
+	t.Helper()
+	wr := httptest.NewRecorder()
+	rq := httptest.NewRequest("GET", "/", nil)
+	rq.Header.Set("User-Agent", "UA")
+	idt := &idp.Identity{Subject: "u-1", Provider: provider}
+	tok := &idp.Tokens{AccessToken: "old-at", RefreshToken: "rt-1", Expiry: time.Now().Add(5 * time.Second)} // within 60s skew
+	if err := m.Issue(wr, rq, idt, nil, tok); err != nil {
+		t.Fatal(err)
+	}
+	return wr.Result().Cookies()[0]
+}
+
 func readWithCookie(t *testing.T, m Manager, c *http.Cookie) (*Session, error) {
 	rq := httptest.NewRequest("GET", "/", nil)
 	rq.Header.Set("User-Agent", "UA")
@@ -414,5 +428,116 @@ func TestStateManagerRefreshNonRotatingKeepsOldRT(t *testing.T) {
 	// refresh must NOT extend the session past its absolute TTL (1h from issue)
 	if time.Until(rec.Session.Expiry) > time.Hour {
 		t.Fatalf("session extended beyond absolute TTL: %v remaining", time.Until(rec.Session.Expiry))
+	}
+}
+
+func stateIdPManager(t *testing.T, store StateStore, known []string) Manager {
+	t.Helper()
+	return stateMgr(t, store, func(c *Config) { c.KnownIdPs = known })
+}
+
+func TestStateManagerSessionFromRemovedIdPIsInvalid(t *testing.T) {
+	store := newMemStore()
+	issuer := stateIdPManager(t, store, []string{"staff", "customers"})
+	cookies := issueFrom(t, issuer, "customers")
+	reader := stateIdPManager(t, store, []string{"staff"}) // "customers" was removed from the config
+	if _, err := readWithCookie(t, reader, cookies[0]); !errors.Is(err, ErrInvalidSession) {
+		t.Fatalf("err = %v, want ErrInvalidSession", err)
+	}
+}
+
+func TestStateManagerSessionWithoutIdPAttributedToSoleIdP(t *testing.T) {
+	store := newMemStore()
+	legacy := stateIdPManager(t, store, nil) // how a pre-multi-IdP build stored it: no idp
+	cookies := issueFrom(t, legacy, "")
+	sole := stateIdPManager(t, store, []string{"corp"})
+	s, err := readWithCookie(t, sole, cookies[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.IdP != "corp" {
+		t.Fatalf("Session.IdP = %q, want corp", s.IdP)
+	}
+	if s.CorrelationID == "" {
+		t.Fatal("CorrelationID must be non-empty")
+	}
+}
+
+func TestStateManagerSessionWithoutIdPRejectedWhenSeveralIdPs(t *testing.T) {
+	store := newMemStore()
+	legacy := stateIdPManager(t, store, nil)
+	cookies := issueFrom(t, legacy, "")
+	several := stateIdPManager(t, store, []string{"staff", "customers"})
+	if _, err := readWithCookie(t, several, cookies[0]); !errors.Is(err, ErrInvalidSession) {
+		t.Fatalf("err = %v, want ErrInvalidSession", err)
+	}
+}
+
+// swapOnReReadStore serves the real record on the first Get and replacement on
+// later ones: what a refresh re-read sees when another instance (e.g. an old
+// build during a rolling deploy) re-stored the record in between.
+type swapOnReReadStore struct {
+	StateStore
+	replacement []byte // nil ⇒ pass through
+	gets        int
+}
+
+func (s *swapOnReReadStore) Get(ctx context.Context, key string) ([]byte, error) {
+	s.gets++
+	if s.replacement != nil && s.gets > 1 {
+		return s.replacement, nil
+	}
+	return s.StateStore.Get(ctx, key)
+}
+
+// idpLessRecord returns the sealed bytes of a freshly refreshed record that has
+// no idp field. Records are sealed with the key and stateAAD only, so they are
+// valid under any store key.
+func idpLessRecord(t *testing.T) []byte {
+	t.Helper()
+	store := newMemStore()
+	issueFrom(t, stateIdPManager(t, store, nil), "") // access token an hour out
+	for _, e := range store.m {
+		return e.val
+	}
+	t.Fatal("no record stored")
+	return nil
+}
+
+func TestStateManagerReAdmitsRecordFromRefreshReRead(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		known   []string
+		wantIdP string
+		wantErr error
+	}{
+		{name: "sole IdP attributed", known: []string{"a"}, wantIdP: "a"},
+		{name: "several IdPs rejected", known: []string{"a", "b"}, wantErr: ErrInvalidSession},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &swapOnReReadStore{StateStore: newMemStore()}
+			f := &fakeRefresher{}
+			cfg := Config{
+				CookieName: "hog_session", Key: []byte(key32), TTL: time.Hour,
+				FingerprintHeaders: []string{"User-Agent"}, KnownIdPs: tc.known,
+			}
+			m, err := NewStateManager(cfg, store, f, 60*time.Second, "hog:sess:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cookie := issueExpiringATFrom(t, m, "a")
+			store.replacement = idpLessRecord(t)
+
+			got, err := readWithCookie(t, m, cookie)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if store.gets != 2 || f.n != 0 {
+				t.Fatalf("gets = %d, refreshes = %d, want the re-read path (2, 0)", store.gets, f.n)
+			}
+			if tc.wantErr == nil && got.IdP != tc.wantIdP {
+				t.Fatalf("Session.IdP = %q, want %q", got.IdP, tc.wantIdP)
+			}
+		})
 	}
 }

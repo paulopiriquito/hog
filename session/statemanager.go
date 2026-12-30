@@ -149,7 +149,9 @@ func (m *stateManager) Read(r *http.Request) (*Session, error) {
 		return nil, ErrInvalidSession
 	}
 	rec = m.maybeRefresh(r.Context(), key, c.Value, rec)
-	if rec == nil {
+	// Admit again: the refresh path may return a record re-read from the store,
+	// e.g. one an instance on an older build re-stored without its IdP.
+	if rec == nil || !admitIdP(m.cfg, &rec.Session) {
 		return nil, ErrInvalidSession
 	}
 	rec.Session.CorrelationID = correlationID(c.Value)
