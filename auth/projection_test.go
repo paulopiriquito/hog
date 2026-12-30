@@ -242,3 +242,44 @@ func TestProjectionOmitsIdPHeaderWhenUnknown(t *testing.T) {
 		t.Fatalf("X-User-Idp = %q, want it absent", v)
 	}
 }
+
+func TestProjectionGroupsHeaderCannotClobberTrustedHeaders(t *testing.T) {
+	cases := []struct {
+		name     string
+		proj     *route.ProjectionConfig
+		groupsAs string
+		idp      string
+		wantIdP  string
+	}{
+		{name: "groups.as idp", groupsAs: "idp", idp: "staff", wantIdP: "staff"},
+		{name: "groups.as idp, no IdP", groupsAs: "idp"},
+		{name: "groups.as id", groupsAs: "id", idp: "staff", wantIdP: "staff"},
+		{
+			name: "explicit groups header in another case",
+			proj: &route.ProjectionConfig{Session: &route.SessionProjection{
+				Groups: &route.GroupsProjection{Header: "x-user-idp"},
+			}},
+			groupsAs: "groups", idp: "staff", wantIdP: "staff",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got http.Header
+			req := httptest.NewRequest("GET", "/", nil)
+			req = req.WithContext(session.WithPrincipal(req.Context(), &session.Principal{
+				Subject: "u-1", IdP: tc.idp, Groups: []string{"real"},
+			}))
+			chain.Compose(headerEcho(&got), ProjectionGate(tc.proj, tc.groupsAs)).ServeHTTP(httptest.NewRecorder(), req)
+
+			if v := got.Get("X-User-Id"); v != "u-1" {
+				t.Fatalf("X-User-Id = %q, want u-1", v)
+			}
+			if v := got.Values("X-User-Idp"); tc.wantIdP == "" && len(v) != 0 {
+				t.Fatalf("X-User-Idp = %q, want it absent", v)
+			}
+			if v := got.Get("X-User-Idp"); v != tc.wantIdP {
+				t.Fatalf("X-User-Idp = %q, want %q", v, tc.wantIdP)
+			}
+		})
+	}
+}

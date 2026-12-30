@@ -86,7 +86,18 @@ func applyProjection(r *http.Request, p *session.Principal, proj *route.Projecti
 		}
 	}
 
-	// Trusted, un-clobberable values, written last so no claim can override them.
+	// Groups header: always clear any inbound spoof; set only when groups exist.
+	// A groups header configured to collide with a trusted header is not written
+	// at all, so the group list never appears there.
+	if h := http.CanonicalHeaderKey(groupsHeader); h != "X-User-Id" && h != "X-User-Idp" {
+		r.Header.Del(groupsHeader)
+		if len(p.Groups) > 0 {
+			setHeaderSafe(r, groupsHeader, strings.Join(p.Groups, ","))
+		}
+	}
+
+	// Trusted, un-clobberable values, written last so that neither a claim nor
+	// the groups header can override them.
 	setHeaderSafe(r, "X-User-Id", p.Subject)
 
 	// The IdP that authenticated the principal. A subject is only unique within
@@ -95,12 +106,6 @@ func applyProjection(r *http.Request, p *session.Principal, proj *route.Projecti
 	r.Header.Del("X-User-Idp")
 	if p.IdP != "" {
 		setHeaderSafe(r, "X-User-Idp", p.IdP)
-	}
-
-	// Groups header: always clear any inbound spoof; set only when groups exist.
-	r.Header.Del(groupsHeader)
-	if len(p.Groups) > 0 {
-		setHeaderSafe(r, groupsHeader, strings.Join(p.Groups, ","))
 	}
 }
 

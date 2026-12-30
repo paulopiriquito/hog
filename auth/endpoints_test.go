@@ -656,6 +656,9 @@ func TestCallbackForNonLoginIdPIs400(t *testing.T) {
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400", rec.Code)
 			}
+			if body := rec.Body.String(); !strings.Contains(body, "unknown identity provider") {
+				t.Fatalf("body = %q, want the unknown identity provider rejection", body)
+			}
 			if a.lastNonce != "" || api.lastNonce != "" {
 				t.Fatal("no code exchange may happen")
 			}

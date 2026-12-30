@@ -181,6 +181,9 @@ func TestAssertionGateNoPrincipalRequireBearerFalseProducesOne(t *testing.T) {
 	if gotP.AccessToken != "" {
 		t.Fatalf("assertion-only principal must not carry an access token, got %q", gotP.AccessToken)
 	}
+	if gotP.IdP != "" {
+		t.Fatalf("assertion-only principal must not name an IdP, got %q", gotP.IdP)
+	}
 }
 
 func TestIssueAssertionReplacesClientSuppliedHeader(t *testing.T) {
@@ -240,7 +243,7 @@ func TestAssertionGateEnrichmentKeepsIdP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := iss.Mint(&session.Principal{Subject: "u-1"})
+	token, err := iss.Mint(&session.Principal{Subject: "u-1", Passport: map[string]any{"email": "u1@x.co"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,5 +260,8 @@ func TestAssertionGateEnrichmentKeepsIdP(t *testing.T) {
 
 	if gotP == nil || gotP.IdP != "staff" {
 		t.Fatalf("enriched principal must keep IdP, got %+v", gotP)
+	}
+	if gotP.Passport["email"] != "u1@x.co" {
+		t.Fatalf("assertion must have enriched the principal, got passport %v", gotP.Passport)
 	}
 }
