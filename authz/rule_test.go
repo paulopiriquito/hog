@@ -94,3 +94,16 @@ func TestRequireIdPDecodesScalarAndList(t *testing.T) {
 		}
 	}
 }
+
+// A require built in code with an empty IdP name must not be satisfied by a
+// principal that carries no IdP.
+func TestRequireIdPNeverSatisfiedByUnattributedPrincipal(t *testing.T) {
+	for _, r := range []Require{
+		{IdP: StringOrList{""}},
+		{IdP: StringOrList{"", "staff"}},
+	} {
+		if Satisfied(r, &session.Principal{Subject: "u-1"}) {
+			t.Fatalf("require %v satisfied by a principal with no IdP", r.IdP)
+		}
+	}
+}

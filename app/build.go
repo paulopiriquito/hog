@@ -197,7 +197,7 @@ func Build(cfg Config, reg *registry.Registry, logger *slog.Logger) (*App, error
 	// (The `auth` block alone is not part of this: without a session it is inert
 	// for any configuration, verification-only or not.)
 	if sess != nil && idps != nil && len(idps.LoginNames()) == 0 {
-		return nil, fmt.Errorf("the IdP is declared verificationOnly but the gateway also configures a session: a verification-only IdP cannot run the login flow that issues the session cookie, so no login, callback or logout endpoint can be mounted. Remove the session block to run this instance as a token-verifying gateway, or give the IdP a clientSecret and redirectURL and drop verificationOnly")
+		return nil, fmt.Errorf("no IdP can log users in (every IdP is declared verificationOnly) but the gateway also configures a session: a verification-only IdP cannot run the login flow that issues the session cookie, so no login, callback or logout endpoint can be mounted. Remove the session block to run this instance as a token-verifying gateway, or give an IdP a clientSecret and redirectURL and drop verificationOnly")
 	}
 	// Identity resolution gates. SessionGate is nil-safe (pass-through when no
 	// cookie manager); the Bearer gate is available whenever an IdP is configured.
@@ -478,9 +478,11 @@ func buildSession(g gateway.Settings, idCfg session.IdentityConfig, reg *registr
 	cfg.PassportClaims = idCfg.Claims
 	cfg.Groups = idCfg.Groups
 	cfg.SubjectClaim = idCfg.SubjectClaim
-	if idps != nil {
-		cfg.KnownIdPs = idps.LoginNames()
-	}
+	// The assembled gateway always knows its IdP set, so the set is authoritative
+	// even when empty: with no IdP resource, a session that names an IdP is
+	// refused. LoginNames is nil-safe.
+	cfg.EnforceIdP = true
+	cfg.KnownIdPs = idps.LoginNames()
 
 	if g.StateProvider.Kind != 0 {
 		spc, err := session.ParseStateProvider(g.StateProvider)

@@ -18,6 +18,33 @@ type Require struct {
 	IdP    StringOrList            `yaml:"idp"`
 }
 
+// UnmarshalYAML decodes the require block. A key that is present with a null
+// value (`idp:` or `idp: ~`, which is also what an environment placeholder
+// expanding to nothing leaves behind) never reaches StringOrList.UnmarshalYAML,
+// so it would decode exactly like an absent key and the constraint would
+// vanish. A null idp is recorded as a non-nil empty list instead, which Compile
+// rejects; an absent idp stays nil (no constraint).
+func (r *Require) UnmarshalYAML(node *yaml.Node) error {
+	type plain Require
+	var p plain
+	if err := node.Decode(&p); err != nil {
+		return err
+	}
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			v := node.Content[i+1]
+			if v.Kind == yaml.AliasNode && v.Alias != nil {
+				v = v.Alias
+			}
+			if node.Content[i].Value == "idp" && v.ShortTag() == "!!null" {
+				p.IdP = StringOrList{}
+			}
+		}
+	}
+	*r = Require(p)
+	return nil
+}
+
 // StringOrList decodes a YAML scalar or sequence into a []string (any-of).
 type StringOrList []string
 
@@ -53,8 +80,12 @@ func Satisfied(r Require, p *session.Principal) bool {
 	if p == nil {
 		return false
 	}
-	if len(r.IdP) > 0 && !containsStr(r.IdP, p.IdP) {
-		return false
+	if len(r.IdP) > 0 {
+		// An unattributed principal never satisfies an IdP constraint, whatever
+		// the list holds: a require built in code could name "".
+		if p.IdP == "" || !containsStr(r.IdP, p.IdP) {
+			return false
+		}
 	}
 	if len(r.Groups) > 0 && !anyGroup(p.Groups, r.Groups) {
 		return false

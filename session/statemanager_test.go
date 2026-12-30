@@ -621,3 +621,25 @@ func TestStateManagerDoesNotRefreshUnadmittedSession(t *testing.T) {
 		})
 	}
 }
+
+func TestStateManagerSessionNamingIdPRefusedWhenEnforcedAndNoneKnown(t *testing.T) {
+	store := newMemStore()
+	cookies := issueFrom(t, stateIdPManager(t, store, []string{"a", "b"}), "b")
+	reader := stateMgr(t, store, func(c *Config) { c.EnforceIdP = true }) // every IdP was removed from the config
+	if _, err := readWithCookie(t, reader, cookies[0]); !errors.Is(err, ErrInvalidSession) {
+		t.Fatalf("err = %v, want ErrInvalidSession", err)
+	}
+}
+
+func TestStateManagerSessionWithoutIdPAdmittedWhenEnforcedAndNoneKnown(t *testing.T) {
+	store := newMemStore()
+	cookies := issueFrom(t, stateIdPManager(t, store, nil), "")
+	reader := stateMgr(t, store, func(c *Config) { c.EnforceIdP = true })
+	s, err := readWithCookie(t, reader, cookies[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.IdP != "" {
+		t.Fatalf("Session.IdP = %q, want it left empty", s.IdP)
+	}
+}

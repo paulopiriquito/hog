@@ -216,3 +216,47 @@ func TestSessionIdPNotCheckedWithoutKnownIdPs(t *testing.T) {
 		t.Fatalf("session = %+v, err = %v", s, err)
 	}
 }
+
+func enforcingIdPManager(t *testing.T, known []string) Manager {
+	t.Helper()
+	m, err := NewManager(Config{
+		CookieName: "hog_session", Key: []byte(key32), TTL: time.Hour,
+		FingerprintHeaders: []string{"User-Agent"}, KnownIdPs: known, EnforceIdP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// With enforcement on and no IdP configured, a session that names an IdP names
+// one the gateway does not vouch for.
+func TestSessionNamingIdPRefusedWhenEnforcedAndNoneKnown(t *testing.T) {
+	cookies := issueFrom(t, idpManager(t, []string{"a", "b"}), "b")
+	if _, err := readAll(enforcingIdPManager(t, nil), cookies); err != ErrInvalidSession {
+		t.Fatalf("err = %v, want ErrInvalidSession", err)
+	}
+}
+
+// A session that never recorded an IdP keeps working on a gateway with none.
+func TestSessionWithoutIdPAdmittedWhenEnforcedAndNoneKnown(t *testing.T) {
+	cookies := issueFrom(t, idpManager(t, nil), "")
+	s, err := readAll(enforcingIdPManager(t, nil), cookies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.IdP != "" {
+		t.Fatalf("Session.IdP = %q, want it left empty", s.IdP)
+	}
+}
+
+// Enforcement changes nothing when the known set is not empty.
+func TestSessionEnforcedWithKnownIdPsUnchanged(t *testing.T) {
+	m := enforcingIdPManager(t, []string{"a", "b"})
+	if s, err := readAll(m, issueFrom(t, m, "b")); err != nil || s.IdP != "b" {
+		t.Fatalf("session = %+v, err = %v", s, err)
+	}
+	if _, err := readAll(enforcingIdPManager(t, []string{"a"}), issueFrom(t, m, "b")); err != ErrInvalidSession {
+		t.Fatalf("removed IdP: err = %v, want ErrInvalidSession", err)
+	}
+}

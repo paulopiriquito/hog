@@ -65,9 +65,14 @@ func makeSession(cfg Config, idt *idp.Identity, userinfo map[string]any, tok *id
 // otherwise, because it cannot be told which provider vouched for the subject.
 // In the server-side (state) manager the attribution may be persisted by the
 // next silent refresh.
+//
+// With no known IdP there is no check, unless cfg.EnforceIdP says the empty set
+// is authoritative (a gateway assembled with no IdP resource): a session that
+// names an IdP is then refused, since the gateway vouches for none, and one
+// that names none is admitted unchanged.
 func admitIdP(cfg Config, s *Session) bool {
 	if len(cfg.KnownIdPs) == 0 {
-		return true
+		return !cfg.EnforceIdP || s.IdP == ""
 	}
 	if s.IdP == "" {
 		if len(cfg.KnownIdPs) != 1 {

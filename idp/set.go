@@ -157,9 +157,11 @@ func (s *Set) LoginNames() []string {
 //
 // With several, the token's iss claim is read WITHOUT verification, and only to
 // choose which connectors to ask: one that declares a non-empty issuer
-// (IssuerAware) is skipped unless it matches. Every connector that is asked
-// still performs its own full verification, so a forged iss selects a verifier
-// that then rejects the token.
+// (IssuerAware) is skipped unless it matches. The match is an exact string
+// comparison, so an issuer alias the connector's own verifier would accept (for
+// example Google's scheme-less accounts.google.com) does not select it. Every
+// connector that is asked still performs its own full verification, so a forged
+// iss selects a verifier that then rejects the token.
 func (s *Set) VerifyAccessToken(ctx context.Context, raw string) (*Identity, error) {
 	if s == nil {
 		return nil, ErrNoMatchingIdP

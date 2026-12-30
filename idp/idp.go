@@ -54,7 +54,11 @@ func IsVerificationOnly(p IdP) bool {
 // issuer of the tokens it verifies. With several IdPs configured, a Bearer
 // token is only handed to the connectors whose issuer matches its iss claim.
 // A connector that does not implement it is asked to verify every token, and an
-// empty Issuer means the connector is asked for every token.
+// empty Issuer means the connector is asked for every token. The issuer is
+// compared to the token's iss by exact string, so with several IdPs an issuer
+// alias that a connector's verifier would accept (for example Google's
+// scheme-less accounts.google.com) is not matched; a single-IdP gateway is
+// unaffected, because its sole connector is handed every token.
 type IssuerAware interface {
 	// Issuer returns the exact iss value of the tokens this connector accepts.
 	Issuer() string

@@ -187,3 +187,35 @@ func TestCompileRejectsTypoedRequireField(t *testing.T) {
 		t.Fatal("require with only an unrecognized field (typo) ⇒ error (Groups/Claims stay empty ⇒ would always-allow)")
 	}
 }
+
+// A present-but-null idp (what an environment placeholder expanding to nothing
+// leaves behind) must not silently drop the constraint.
+func TestCompileRejectsNullIdP(t *testing.T) {
+	for _, require := range []string{"{ groups: [g], idp: }", "{ groups: [g], idp: ~ }"} {
+		t.Run(require, func(t *testing.T) {
+			_, err := Compile(context.Background(), []config.Resource{
+				policyResource(t, "  require: "+require+"\n"),
+			})
+			if err == nil || !strings.Contains(err.Error(), "idp has an empty value list") {
+				t.Fatalf("err = %v, want one containing %q", err, "idp has an empty value list")
+			}
+		})
+	}
+}
+
+func TestCompileAbsentIdPIsNoConstraint(t *testing.T) {
+	ps, err := Compile(context.Background(), []config.Resource{
+		policyResource(t, "  require: { groups: [g] }\n"),
+	})
+	if err != nil {
+		t.Fatalf("require without idp must compile: %v", err)
+	}
+	for _, p := range ps {
+		if p.Require == nil || len(p.Require.IdP) != 0 {
+			t.Fatalf("require = %+v, want no IdP constraint", p.Require)
+		}
+		if !Satisfied(*p.Require, &session.Principal{Subject: "u-1", Groups: []string{"g"}}) {
+			t.Fatal("a principal in the group and with no IdP must satisfy")
+		}
+	}
+}

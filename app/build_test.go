@@ -2909,3 +2909,35 @@ spec: { type: oidc, issuer: `+fakeIssuer(t)+`, clientID: c, clientSecret: s, red
 		})
 	}
 }
+
+// A gateway with a session and no IdP resource vouches for no IdP: a session
+// that names one (issued before every IdP was removed from the config) is
+// refused, while a session that never recorded an IdP keeps working.
+func TestBuildSessionNamingIdPRefusedWithoutIdPResource(t *testing.T) {
+	reg := registry.New()
+	registerEchoIdP(reg)
+	idp.Register(reg)
+	two := buildFrom(t, reg, twoIdPGateway(fakeIssuer(t), fakeIssuer(t), "")+echoIdPAppRoute)
+	fromB := issueSessionFor(t, two, "b", hourToken())
+	if rec := getWithCookies(two, "/app/", fromB); rec.Code != http.StatusOK || rec.Body.String() != "u-1|b" {
+		t.Fatalf("two-IdP gateway: /app/ → %d %q, want 200 u-1|b", rec.Code, rec.Body.String())
+	}
+
+	// The same key and session block, but no IdP resource at all.
+	none := buildFrom(t, reg, `
+kind: Gateway
+metadata: { name: hog }
+spec:
+  session:
+    key: "`+testKey+`"
+`+echoIdPAppRoute)
+	if rec := getWithCookies(none, "/app/", fromB); rec.Code != http.StatusFound {
+		t.Fatalf("no-IdP gateway, session from b: /app/ → %d %q, want a 302 to the login", rec.Code, rec.Body.String())
+	}
+
+	// A session that never recorded an IdP is still served, unattributed.
+	legacy := mintSessionCookie(t, testKey)
+	if rec := getWithCookies(none, "/app/", legacy); rec.Code != http.StatusOK || rec.Body.String() != "u-1|" {
+		t.Fatalf("no-IdP gateway, session with no IdP: /app/ → %d %q, want 200 u-1|", rec.Code, rec.Body.String())
+	}
+}
