@@ -145,6 +145,9 @@ func (m *stateManager) Read(r *http.Request) (*Session, error) {
 	if !fingerprintEqual(rec.Session.Fingerprint, computeFingerprint(m.cfg.FingerprintHeaders, r)) {
 		return nil, ErrInvalidSession
 	}
+	if !admitIdP(m.cfg, &rec.Session) {
+		return nil, ErrInvalidSession
+	}
 	rec = m.maybeRefresh(r.Context(), key, c.Value, rec)
 	if rec == nil {
 		return nil, ErrInvalidSession

@@ -8,9 +8,13 @@ import "context"
 // backend-forwarding proxy, the authz gate, and plugins. It carries identity +
 // the access token (for backend calls) but NEVER the refresh token or fingerprint.
 type Principal struct {
-	Subject     string
-	Passport    map[string]any
-	Groups      []string
+	Subject  string
+	Passport map[string]any
+	Groups   []string
+	// IdP is the metadata.name of the IdP resource that authenticated the
+	// principal. Subjects are only unique per IdP, so authorization that keys
+	// on the subject should also check this.
+	IdP         string
 	AccessToken string
 
 	// SessionID is a non-reversible session correlation handle, safe to log.
@@ -25,6 +29,7 @@ func (s *Session) Principal() *Principal {
 		Subject:     s.Subject,
 		Passport:    s.Passport,
 		Groups:      s.Groups,
+		IdP:         s.IdP,
 		AccessToken: s.AccessToken,
 		SessionID:   s.CorrelationID,
 	}

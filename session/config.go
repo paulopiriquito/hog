@@ -30,6 +30,10 @@ type Config struct {
 	InfoPath           string
 	PostLogoutRedirect string
 	SubjectClaim       string // claim that becomes the session subject ("sub" = the token's own subject)
+	// KnownIdPs lists the IdP names allowed to own a session (the login-capable
+	// IdPs of the gateway). Empty disables the check. A session with no IdP is
+	// attributed to the sole entry when there is exactly one.
+	KnownIdPs []string
 }
 
 // rawConfig mirrors the YAML; pointers distinguish "omitted" from "explicit empty".
