@@ -50,12 +50,17 @@ type oidcIdP struct {
 	provider         *oidc.Provider
 	pkce             bool
 	verifyOnly       bool
+	issuer           string
 }
 
 // VerificationOnly implements idp.VerificationOnly: it reports whether this
 // connector was declared `verificationOnly: true`, and so can only verify
 // tokens another party issued.
 func (o *oidcIdP) VerificationOnly() bool { return o.verifyOnly }
+
+// Issuer implements idp.IssuerAware: the configured issuer URL, which go-oidc
+// checks against the iss claim of every token this connector verifies.
+func (o *oidcIdP) Issuer() string { return o.issuer }
 
 // errVerificationOnly is the refusal every login-flow entry point returns
 // (or, where the signature has no error to return, panics with).
@@ -332,5 +337,6 @@ func newOIDC(ctx context.Context, cfg oidcConfig) (IdP, error) {
 		provider:         provider,
 		pkce:             pkce,
 		verifyOnly:       cfg.VerificationOnly,
+		issuer:           cfg.Issuer,
 	}, nil
 }

@@ -23,6 +23,11 @@ type Identity struct {
 	Email   string         // email claim, if present
 	Name    string         // name claim, if present
 	Claims  map[string]any // full claim set, for downstream projection (#3)
+
+	// Provider is the metadata.name of the kind: IdP resource that produced
+	// this identity. HOG sets it — Set.VerifyAccessToken on the Bearer path, the
+	// auth callback on the login path. A connector leaves it empty.
+	Provider string
 }
 
 // VerificationOnly is the optional interface a connector implements when it can
@@ -43,6 +48,15 @@ type VerificationOnly interface {
 func IsVerificationOnly(p IdP) bool {
 	v, ok := p.(VerificationOnly)
 	return ok && v.VerificationOnly()
+}
+
+// IssuerAware is the optional interface a connector implements to declare the
+// issuer of the tokens it verifies. With several IdPs configured, a Bearer
+// token is only handed to the connectors whose issuer matches its iss claim.
+// A connector that does not implement it is asked to verify every token.
+type IssuerAware interface {
+	// Issuer returns the exact iss value of the tokens this connector accepts.
+	Issuer() string
 }
 
 // IdP is the external identity-provider connector.
