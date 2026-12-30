@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -14,7 +17,7 @@ type stubIdP struct {
 	verifyOnly bool
 	id         *Identity
 	err        error
-	calls      int
+	calls      atomic.Int64
 }
 
 func (s *stubIdP) AuthCodeURL(state, nonce, codeVerifier string) string {
@@ -31,7 +34,7 @@ func (s *stubIdP) UsesPKCE() bool                                           { re
 func (s *stubIdP) Issuer() string                                           { return s.issuer }
 func (s *stubIdP) VerificationOnly() bool                                   { return s.verifyOnly }
 func (s *stubIdP) VerifyAccessToken(context.Context, string) (*Identity, error) {
-	s.calls++
+	s.calls.Add(1)
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -158,14 +161,15 @@ func TestSetVerifyAccessTokenRoutesByIssuer(t *testing.T) {
 	if id.Subject != "from-b" || id.Provider != "b" {
 		t.Fatalf("identity = %+v, want from-b via b", id)
 	}
-	if a.calls != 0 {
-		t.Fatalf("connector a was asked to verify a token from another issuer (%d calls)", a.calls)
+	if n := a.calls.Load(); n != 0 {
+		t.Fatalf("connector a was asked to verify a token from another issuer (%d calls)", n)
 	}
 }
 
 func TestSetVerifyAccessTokenUnknownIssuer(t *testing.T) {
 	a := &stubIdP{issuer: "https://a", id: &Identity{Subject: "from-a"}}
-	s, err := NewSet([]Named{{"a", a}}, "")
+	b := &stubIdP{issuer: "https://b", id: &Identity{Subject: "from-b"}}
+	s, err := NewSet([]Named{{"a", a}, {"b", b}}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,8 +178,8 @@ func TestSetVerifyAccessTokenUnknownIssuer(t *testing.T) {
 			t.Fatalf("token %q: err = %v, want ErrNoMatchingIdP", tok, err)
 		}
 	}
-	if a.calls != 0 {
-		t.Fatalf("connector a verified a token it does not issue (%d calls)", a.calls)
+	if na, nb := a.calls.Load(), b.calls.Load(); na != 0 || nb != 0 {
+		t.Fatalf("a connector verified a token it does not issue (a: %d calls, b: %d calls)", na, nb)
 	}
 }
 
@@ -190,8 +194,8 @@ func TestSetVerifyAccessTokenTriesConnectorsWithoutIssuer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id.Provider != "second" || failing.calls != 1 {
-		t.Fatalf("provider = %q, first.calls = %d", id.Provider, failing.calls)
+	if id.Provider != "second" || failing.calls.Load() != 1 {
+		t.Fatalf("provider = %q, first.calls = %d", id.Provider, failing.calls.Load())
 	}
 }
 
@@ -204,6 +208,164 @@ func TestSetVerifyAccessTokenReportsVerifierError(t *testing.T) {
 	}
 	if _, err := s.VerifyAccessToken(context.Background(), tokenWithIssuer("https://a")); !errors.Is(err, want) {
 		t.Fatalf("err = %v, want the connector's own error", err)
+	}
+}
+
+func TestSetVerifyAccessTokenLeavesConnectorIdentityUntouched(t *testing.T) {
+	shared := &Identity{Subject: "from-a"}
+	s, err := NewSet([]Named{{"a", &stubIdP{issuer: "https://a", id: shared}}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.VerifyAccessToken(context.Background(), tokenWithIssuer("https://a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.Subject != "from-a" || id.Provider != "a" {
+		t.Fatalf("identity = %+v, want from-a via a", id)
+	}
+	if shared.Provider != "" {
+		t.Fatalf("the connector's own identity was mutated: Provider = %q", shared.Provider)
+	}
+}
+
+func TestSetVerifyAccessTokenConcurrentSharedIdentity(t *testing.T) {
+	a := &stubIdP{issuer: "https://a", id: &Identity{Subject: "from-a"}}
+	s, err := NewSet([]Named{{"a", a}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 8
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, err := s.VerifyAccessToken(context.Background(), tokenWithIssuer("https://a"))
+			if err != nil || id.Provider != "a" {
+				t.Errorf("VerifyAccessToken = %+v, %v", id, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := a.calls.Load(); got != n {
+		t.Fatalf("calls = %d, want %d", got, n)
+	}
+}
+
+func TestSetVerifyAccessTokenSoleConnectorIsNotPreFiltered(t *testing.T) {
+	tokens := []string{tokenWithIssuer("https://other"), "not-a-jwt", ""}
+	rejected := errors.New("rejected by the connector")
+	for _, tok := range tokens {
+		accepting := &stubIdP{issuer: "https://a", id: &Identity{Subject: "from-a"}}
+		id, err := Single(accepting).VerifyAccessToken(context.Background(), tok)
+		if err != nil || id == nil || id.Subject != "from-a" {
+			t.Fatalf("token %q: got %+v, %v; want the connector's identity", tok, id, err)
+		}
+		rejecting := &stubIdP{issuer: "https://a", err: rejected}
+		if _, err := Single(rejecting).VerifyAccessToken(context.Background(), tok); !errors.Is(err, rejected) {
+			t.Fatalf("token %q: err = %v, want the connector's own error", tok, err)
+		}
+		if n := rejecting.calls.Load(); n != 1 {
+			t.Fatalf("token %q: calls = %d, want 1", tok, n)
+		}
+	}
+}
+
+func TestSetVerifyAccessTokenEmptyIssuerIsAgnostic(t *testing.T) {
+	other := &stubIdP{issuer: "https://a", id: &Identity{Subject: "from-a"}}
+	agnostic := &stubIdP{issuer: "", id: &Identity{Subject: "from-agnostic"}}
+	s, err := NewSet([]Named{{"a", other}, {"any", agnostic}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.VerifyAccessToken(context.Background(), tokenWithIssuer("https://whatever"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.Provider != "any" || other.calls.Load() != 0 {
+		t.Fatalf("provider = %q, a.calls = %d", id.Provider, other.calls.Load())
+	}
+}
+
+func TestSetNilReceiverReadsAsEmpty(t *testing.T) {
+	var s *Set
+	if n := s.Len(); n != 0 {
+		t.Errorf("Len() = %d", n)
+	}
+	if p, ok := s.Get("a"); ok || p != nil {
+		t.Errorf("Get() = %v, %v", p, ok)
+	}
+	if name, p, ok := s.Default(); ok || p != nil || name != "" {
+		t.Errorf("Default() = %q, %v, %v", name, p, ok)
+	}
+	for _, in := range []string{"", "a"} {
+		if name, p, ok := s.Login(in); ok || p != nil || name != "" {
+			t.Errorf("Login(%q) = %q, %v, %v", in, name, p, ok)
+		}
+	}
+	if got := s.Names(); len(got) != 0 {
+		t.Errorf("Names() = %v", got)
+	}
+	if got := s.LoginNames(); len(got) != 0 {
+		t.Errorf("LoginNames() = %v", got)
+	}
+	id, err := s.VerifyAccessToken(context.Background(), tokenWithIssuer("https://a"))
+	if id != nil || !errors.Is(err, ErrNoMatchingIdP) {
+		t.Errorf("VerifyAccessToken() = %v, %v; want nil, ErrNoMatchingIdP", id, err)
+	}
+}
+
+func TestSetVerifyAccessTokenNilIdentityIsNotAcceptance(t *testing.T) {
+	// A stub with neither id nor err returns (nil, nil).
+	empty := &stubIdP{issuer: "https://a"}
+	next := &stubIdP{issuer: "https://a", id: &Identity{Subject: "from-b"}}
+	s, err := NewSet([]Named{{"a", empty}, {"b", next}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.VerifyAccessToken(context.Background(), tokenWithIssuer("https://a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.Provider != "b" || empty.calls.Load() != 1 {
+		t.Fatalf("provider = %q, a.calls = %d", id.Provider, empty.calls.Load())
+	}
+
+	none, err := NewSet([]Named{{"a", empty}, {"b", &stubIdP{issuer: "https://a"}}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, err := none.VerifyAccessToken(context.Background(), tokenWithIssuer("https://a")); id != nil || err == nil {
+		t.Fatalf("got %v, %v; want no identity and an error", id, err)
+	}
+}
+
+func TestSetVerifyAccessTokenSharedIssuerFallsThrough(t *testing.T) {
+	first := &stubIdP{issuer: "https://a", err: errors.New("wrong audience")}
+	second := &stubIdP{issuer: "https://a", id: &Identity{Subject: "from-second"}}
+	s, err := NewSet([]Named{{"first", first}, {"second", second}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.VerifyAccessToken(context.Background(), tokenWithIssuer("https://a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.Provider != "second" || first.calls.Load() != 1 {
+		t.Fatalf("provider = %q, first.calls = %d", id.Provider, first.calls.Load())
+	}
+}
+
+func TestNewSetCopiesEntries(t *testing.T) {
+	entries := []Named{{"a", &stubIdP{issuer: "https://a"}}, {"b", &stubIdP{issuer: "https://b"}}}
+	s, err := NewSet(entries, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries[0] = Named{Name: "mutated", IdP: entries[1].IdP}
+	if got := s.Names(); !slices.Equal(got, []string{"a", "b"}) {
+		t.Fatalf("Names() = %v, want [a b]", got)
 	}
 }
 

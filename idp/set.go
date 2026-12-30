@@ -79,18 +79,27 @@ func Single(p IdP) *Set {
 	return s
 }
 
-// Len is the number of configured connectors.
-func (s *Set) Len() int { return len(s.entries) }
+// Len is the number of configured connectors. Like every read method of Set,
+// it treats a nil Set as an empty one.
+func (s *Set) Len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.entries)
+}
 
 // Get returns the connector named name.
 func (s *Set) Get(name string) (IdP, bool) {
+	if s == nil {
+		return nil, false
+	}
 	p, ok := s.byName[name]
 	return p, ok
 }
 
 // Default returns the default login connector and its name.
 func (s *Set) Default() (string, IdP, bool) {
-	if !s.hasDef {
+	if s == nil || !s.hasDef {
 		return "", nil, false
 	}
 	return s.def, s.byName[s.def], true
@@ -103,6 +112,9 @@ func (s *Set) Login(name string) (string, IdP, bool) {
 	if name == "" {
 		return s.Default()
 	}
+	if s == nil {
+		return "", nil, false
+	}
 	p, ok := s.byName[name]
 	if !ok || IsVerificationOnly(p) {
 		return "", nil, false
@@ -112,6 +124,9 @@ func (s *Set) Login(name string) (string, IdP, bool) {
 
 // Names lists every connector name in document order.
 func (s *Set) Names() []string {
+	if s == nil {
+		return nil
+	}
 	out := make([]string, 0, len(s.entries))
 	for _, e := range s.entries {
 		out = append(out, e.Name)
@@ -121,6 +136,9 @@ func (s *Set) Names() []string {
 
 // LoginNames lists the names of the login-capable connectors in document order.
 func (s *Set) LoginNames() []string {
+	if s == nil {
+		return nil
+	}
 	out := make([]string, 0, len(s.entries))
 	for _, e := range s.entries {
 		if !IsVerificationOnly(e.IdP) {
@@ -131,18 +149,32 @@ func (s *Set) LoginNames() []string {
 }
 
 // VerifyAccessToken verifies a Bearer access token against the connector that
-// issues it and stamps the returned Identity with that connector's name.
+// issues it and returns a copy of its Identity stamped with that connector's
+// name. The connector's own Identity is not modified.
 //
-// The token's iss claim is read WITHOUT verification, and only to choose which
-// connectors to ask: one that declares an issuer (IssuerAware) is skipped
-// unless it matches. Every connector that is asked still performs its own full
-// verification, so a forged iss selects a verifier that then rejects the token.
+// A set with exactly one connector hands it every token, unfiltered, so a
+// single-IdP gateway accepts exactly what that connector accepts.
+//
+// With several, the token's iss claim is read WITHOUT verification, and only to
+// choose which connectors to ask: one that declares a non-empty issuer
+// (IssuerAware) is skipped unless it matches. Every connector that is asked
+// still performs its own full verification, so a forged iss selects a verifier
+// that then rejects the token.
 func (s *Set) VerifyAccessToken(ctx context.Context, raw string) (*Identity, error) {
-	iss := tokenIssuer(raw)
+	if s == nil {
+		return nil, ErrNoMatchingIdP
+	}
+	filter := len(s.entries) > 1
+	var iss string
+	if filter {
+		iss = tokenIssuer(raw)
+	}
 	err := ErrNoMatchingIdP
 	for _, e := range s.entries {
-		if ia, ok := e.IdP.(IssuerAware); ok && ia.Issuer() != iss {
-			continue
+		if ia, ok := e.IdP.(IssuerAware); filter && ok {
+			if want := ia.Issuer(); want != "" && want != iss {
+				continue
+			}
 		}
 		id, verr := e.IdP.VerifyAccessToken(ctx, raw)
 		if verr != nil {
@@ -152,8 +184,10 @@ func (s *Set) VerifyAccessToken(ctx context.Context, raw string) (*Identity, err
 		if id == nil {
 			continue
 		}
-		id.Provider = e.Name
-		return id, nil
+		// A connector may hand the same Identity to concurrent callers.
+		out := *id
+		out.Provider = e.Name
+		return &out, nil
 	}
 	return nil, err
 }

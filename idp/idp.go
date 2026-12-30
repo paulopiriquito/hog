@@ -53,7 +53,8 @@ func IsVerificationOnly(p IdP) bool {
 // IssuerAware is the optional interface a connector implements to declare the
 // issuer of the tokens it verifies. With several IdPs configured, a Bearer
 // token is only handed to the connectors whose issuer matches its iss claim.
-// A connector that does not implement it is asked to verify every token.
+// A connector that does not implement it is asked to verify every token, and an
+// empty Issuer means the connector is asked for every token.
 type IssuerAware interface {
 	// Issuer returns the exact iss value of the tokens this connector accepts.
 	Issuer() string
