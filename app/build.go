@@ -7,10 +7,12 @@ import (
 	"crypto/ed25519"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/paulopiriquito/hog/v2/auth"
 	"github.com/paulopiriquito/hog/v2/authz"
@@ -236,6 +238,9 @@ func Build(cfg Config, reg *registry.Registry, logger *slog.Logger) (*App, error
 	seen := make(map[string]string) // match pattern -> first route name using it
 	compiledPolicies, err := authz.Compile(context.Background(), cfg.Policies)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkPolicyIdPs(compiledPolicies, idps); err != nil {
 		return nil, err
 	}
 	trusted, err := chain.ParseTrustedProxies(cfg.Gateway.TrustedProxies)
@@ -528,6 +533,29 @@ func buildIdPs(resources []config.Resource, reg *registry.Registry, defaultName 
 		entries = append(entries, idp.Named{Name: r.Metadata.Name, IdP: got})
 	}
 	return idp.NewSet(entries, defaultName)
+}
+
+// checkPolicyIdPs rejects a policy whose require.idp names an IdP that is not
+// configured: no principal could ever carry that name. Policies are checked in
+// name order so the reported one is stable. A nil idps has no names.
+func checkPolicyIdPs(policies map[string]*authz.Policy, idps *idp.Set) error {
+	configured := idps.Names()
+	list := "none"
+	if len(configured) > 0 {
+		list = strings.Join(configured, ", ")
+	}
+	for _, key := range slices.Sorted(maps.Keys(policies)) {
+		p := policies[key]
+		if p.Require == nil {
+			continue
+		}
+		for _, name := range p.Require.IdP {
+			if !slices.Contains(configured, name) {
+				return fmt.Errorf("policy %q: require.idp names %q, which is not a configured IdP (configured: %s)", p.Name, name, list)
+			}
+		}
+	}
+	return nil
 }
 
 // handlerForwardsIdentity reads the terminal handler's forwardIdentity flag so an

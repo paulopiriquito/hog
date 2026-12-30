@@ -420,6 +420,45 @@ spec: { match: /a-only/, type: service, handler: { type: echo-idp }, access: { a
 	}
 }
 
+func TestBuildRejectsPolicyNamingUnknownIdP(t *testing.T) {
+	reg := registry.New()
+	terminal.Register(reg)
+	idp.Register(reg)
+	cfg, err := Parse(mustDecode(t, twoIdPGateway(fakeIssuer(t), fakeIssuer(t), "")+`---
+kind: Policy
+metadata: { name: from-c }
+spec: { require: { idp: [a, c] } }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Build(cfg, reg, nil)
+	want := `policy "from-c": require.idp names "c", which is not a configured IdP (configured: a, b)`
+	if err == nil || err.Error() != want {
+		t.Fatalf("Build err = %v, want %s", err, want)
+	}
+}
+
+func TestBuildRejectsPolicyRequiringIdPWithoutAny(t *testing.T) {
+	cfg, err := Parse(mustDecode(t, `
+kind: Gateway
+metadata: { name: hog }
+spec: {}
+---
+kind: Policy
+metadata: { name: from-a }
+spec: { require: { idp: [a] } }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Build(cfg, registry.New(), nil)
+	want := `policy "from-a": require.idp names "a", which is not a configured IdP (configured: none)`
+	if err == nil || err.Error() != want {
+		t.Fatalf("Build err = %v, want %s", err, want)
+	}
+}
+
 func TestBuildSessionNeedsALoginCapableIdP(t *testing.T) {
 	reg := registry.New()
 	terminal.Register(reg)
